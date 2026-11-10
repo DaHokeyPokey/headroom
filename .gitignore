@@ -40,6 +40,9 @@ CLAUDE.md
 
 # END LazyTrails local-only package
 
+# Serena project config and memories
+.serena/
+
 # Python
 .venv/
 __pycache__/
