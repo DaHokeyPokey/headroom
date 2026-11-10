@@ -43,6 +43,9 @@ CLAUDE.md
 # Serena project config and memories
 .serena/
 
+# graphify knowledge graph output
+graphify-out/
+
 # Python
 .venv/
 __pycache__/
