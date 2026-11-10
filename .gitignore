@@ -1,0 +1,71 @@
+# BEGIN LazyTrails local-only package
+# LazyTrails local-only package
+prompts/
+.lazytrails/
+.codexignore
+.lazytrails-backups/
+
+# Local-only harness instructions
+AGENTS.md
+**/AGENTS.md
+
+CLAUDE.md
+**/CLAUDE.md
+
+.claude/*
+
+# Local-only harness planning artifacts
+# These paths are already covered by `.lazytrails/`, but are listed to document intent.
+.lazytrails/repo-map.md
+.lazytrails/existing-repo-assessment.md
+.lazytrails/existing-repo-risk-audit.md
+.lazytrails/legacy-modernization-plan.md
+.lazytrails/work-intake.md
+.lazytrails/design-doc.md
+.lazytrails/architecture-plan.md
+.lazytrails/implementation-plan.md
+.lazytrails/execution-plan.md
+.lazytrails/documentation-plan.md
+.lazytrails/state/
+.lazytrails/state/context-scope-changes.md
+.lazytrails/state/current-workflow.md
+.lazytrails/state/current-task.md
+.lazytrails/state/active-decisions.md
+.lazytrails/state/decision-index.md
+.lazytrails/state/session-index.md
+.lazytrails/state/archive/
+.lazytrails/maps/route-test-map.md
+.lazytrails/tasks/current/
+.lazytrails/sessions/
+
+# END LazyTrails local-only package
+
+# Python
+.venv/
+__pycache__/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+
+# OS files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+.Spotlight-V100
+.Trashes
+.fseventsd

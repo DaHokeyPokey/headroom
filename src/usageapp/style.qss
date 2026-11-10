@@ -1,0 +1,84 @@
+/* Palette: background #0f1218, card #1a1f2b, line #2a3140,
+   text #e8ecf3, muted text #9aa5b8, accent #f0916b */
+
+QWidget {
+    color: #e8ecf3;
+    font-family: "Segoe UI";
+    font-size: 14px;
+}
+
+QMainWindow {
+    background: #0f1218;
+}
+
+/* The focus border on the tab replaces the default dotted focus rectangle. */
+QTabBar {
+    qproperty-drawBase: 0;
+    outline: none;
+}
+
+QTabBar::tab {
+    background: transparent;
+    color: #9aa5b8;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 8px 18px;
+    margin: 14px 6px 10px 0;
+}
+
+QTabBar::tab:first {
+    margin-left: 20px;
+}
+
+QTabBar::tab:hover {
+    background: #1a1f2b;
+    color: #e8ecf3;
+}
+
+QTabBar::tab:selected {
+    background: #1a1f2b;
+    color: #f0916b;
+}
+
+QTabBar::tab:focus {
+    border-color: #f0916b;
+}
+
+QFrame#card {
+    background: #1a1f2b;
+    border: 1px solid #2a3140;
+    border-radius: 12px;
+}
+
+QLabel#cardTitle {
+    color: #9aa5b8;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QLabel#bigValue {
+    font-size: 38px;
+    font-weight: 600;
+}
+
+QLabel#muted {
+    color: #9aa5b8;
+}
+
+QLabel#updated {
+    color: #9aa5b8;
+    font-size: 12px;
+}
+
+QProgressBar {
+    background: #2a3140;
+    border: none;
+    border-radius: 4px;
+    min-height: 8px;
+    max-height: 8px;
+}
+
+QProgressBar::chunk {
+    background: #f0916b;
+    border-radius: 4px;
+}
