@@ -7,6 +7,7 @@ so every copy goes through a temporary file and an atomic replace.
 import logging
 import os
 import shutil
+import stat
 import threading
 from pathlib import Path
 
@@ -58,10 +59,10 @@ def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
         log.warning("Could not archive %s: an archive folder is a link", src.name)
         return False
     src_stat = src.stat()
-    try:
-        dest_stat = dest.stat()
-    except FileNotFoundError:
-        dest_stat = None
+    dest_stat = _archived(dest)
+    if dest_stat and not stat.S_ISREG(dest_stat.st_mode):
+        log.warning("Could not archive %s: the archived entry is not a file", src.name)
+        return False
     if dest_stat:
         if (dest_stat.st_size, dest_stat.st_mtime_ns) == (src_stat.st_size, src_stat.st_mtime_ns):
             return False
@@ -82,7 +83,8 @@ def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
             os.fsync(fdst.fileno())
             staged = fdst.tell()
         # The source can shrink while it is being copied, so compare the staged copy right before replacing.
-        if dest.exists() and staged < dest.stat().st_size:
+        current = _archived(dest)
+        if current and staged < current.st_size:
             return _kept_longer(src)
         # The source's time from before the copy: an append during the copy changes it, so the next run copies again.
         os.utime(tmp, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
@@ -90,6 +92,16 @@ def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
     finally:
         tmp.unlink(missing_ok=True)
     return True
+
+
+def _archived(dest: Path) -> os.stat_result | None:
+    """The archived entry's metadata, read without following links. None when there is no copy yet, or when
+    the entry is a link: the real copy replaces it, because os.replace swaps the link itself, never its target."""
+    try:
+        entry = dest.lstat()
+    except FileNotFoundError:
+        return None
+    return None if is_link(dest) else entry
 
 
 def _kept_longer(src: Path) -> bool:

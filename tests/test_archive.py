@@ -310,6 +310,33 @@ class ArchiveSessionsTest(unittest.TestCase):
 
         self.assertIn("WARNING:usageapp.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
 
+    def test_linked_final_entry_is_replaced_by_the_real_copy(self):
+        src = self.write("p/s.jsonl")
+        outside = self.root / "outside.jsonl"
+        outside.write_bytes(src.read_bytes())  # looks exactly like an up-to-date archived copy
+        os.utime(outside, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
+        (self.archive / "p").mkdir(parents=True)
+        try:
+            os.symlink(outside, self.archive / "p" / "s.jsonl")
+        except OSError:
+            self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        self.assertEqual(self.run_archive(), 1)
+
+        self.assertFalse((self.archive / "p" / "s.jsonl").is_symlink())
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+        self.assertEqual(outside.read_bytes(), src.read_bytes())  # the link's target is untouched
+
+    def test_folder_at_final_entry_is_a_conflict(self):
+        self.write("p/s.jsonl")
+        (self.archive / "p" / "s.jsonl").mkdir(parents=True)
+
+        with self.assertLogs(archive.log, "WARNING") as logs:
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not archive s.jsonl: the archived entry is not a file"])
+        self.assertTrue((self.archive / "p" / "s.jsonl").is_dir())
+
     @unittest.skipUnless(os.name == "nt", "junctions exist only on Windows")
     def test_junctions_are_skipped(self):
         import _winapi  # CPython's own tests create junctions this way; no admin needed
