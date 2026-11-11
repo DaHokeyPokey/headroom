@@ -3,6 +3,7 @@
 import os
 import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -100,6 +101,38 @@ class ArchiveSessionsTest(unittest.TestCase):
         )
         self.assertEqual(self.archived("p/s.jsonl"), LINE)
         self.assertEqual([p.name for p in (self.archive / "p").iterdir()], ["s.jsonl"])
+
+    def test_source_that_shrinks_during_copy_keeps_longer_copy(self):
+        src = self.write("p/s.jsonl", LINE * 2)
+        self.run_archive()
+        with src.open("a", encoding="utf-8") as f:
+            f.write(LINE)  # grown, so a copy starts
+
+        def shrunk_copy(_fsrc, fdst):
+            fdst.write(LINE.encode())  # the source was cut down while it was being copied
+
+        with (
+            mock.patch.object(archive.shutil, "copyfileobj", side_effect=shrunk_copy),
+            self.assertLogs(archive.log, "WARNING") as logs,
+        ):
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Kept the longer archived copy of s.jsonl"])
+        self.assertEqual(self.archived("p/s.jsonl"), LINE * 2)
+        self.assertEqual([p.name for p in (self.archive / "p").iterdir()], ["s.jsonl"])
+
+    def test_archive_runs_one_at_a_time(self):
+        self.write("p/s.jsonl")
+
+        with archive._run_lock:
+            worker = threading.Thread(target=self.run_archive)
+            worker.start()
+            worker.join(timeout=0.2)
+            self.assertTrue(worker.is_alive())  # waits for the run already in progress
+
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
 
     def test_failed_replace_keeps_old_copy(self):
         src = self.write("p/s.jsonl")
