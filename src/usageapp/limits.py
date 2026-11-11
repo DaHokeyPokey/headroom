@@ -57,6 +57,10 @@ class LimitTracker:
 
     def _read(self) -> tuple[datetime, object] | None:
         """The file time and rate_limits from one whole version of the file, or None. Sets file_state."""
+        # The .claude folder is checked first, so a linked folder is refused even when the file is absent.
+        if is_link(self._path.parent):
+            self.file_state = "refused"
+            return None
         try:
             entry = self._path.lstat()
         except FileNotFoundError:
@@ -65,8 +69,8 @@ class LimitTracker:
         except OSError:  # there, but cannot even be inspected
             self.file_state = "unreadable"
             return None
-        # Only a plain file is read: a linked file or .claude folder, or a folder at the path, is refused.
-        if is_link(self._path) or is_link(self._path.parent) or not stat.S_ISREG(entry.st_mode):
+        # Only a plain file is read: a linked file, or a folder at the path, is refused.
+        if is_link(self._path) or not stat.S_ISREG(entry.st_mode):
             self.file_state = "refused"
             return None
         try:

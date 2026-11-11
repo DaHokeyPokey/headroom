@@ -248,6 +248,17 @@ class LimitTrackerTest(unittest.TestCase):
         self.assertEqual(tracker.refresh(), {"five_hour": None, "seven_day": None})
         self.assertEqual(tracker.file_state, "refused")
 
+    def test_linked_claude_folder_without_the_file_is_refused(self):
+        real = self.path.parent / "real-claude"
+        real.mkdir()  # no status file at the link's target
+        linked = self.path.parent / "linked-claude"
+        make_dir_link(real, linked)
+        tracker = LimitTracker(self.con, linked / "statusline-last.json")
+
+        tracker.refresh()
+
+        self.assertEqual(tracker.file_state, "refused")
+
     def test_restart_returns_stored_readings(self):
         self.write(status())
         self.tracker.refresh()
