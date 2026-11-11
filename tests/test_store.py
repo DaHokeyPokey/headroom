@@ -32,7 +32,9 @@ class StoreTest(unittest.TestCase):
 
     def test_tables_match_the_plan(self):
         self.assertEqual(self.columns("token_usage"), list(TokenRow._fields))
-        self.assertEqual(self.columns("limit_snapshot"), ["captured_at", "window", "used_percentage", "resets_at"])
+        self.assertEqual(
+            self.columns("limit_snapshot"), ["captured_at", "window", "used_percentage", "resets_at", "last_seen_at"]
+        )
         self.assertEqual(self.columns("project"), ["project", "cwd"])
 
     def test_same_pair_is_stored_once(self):
@@ -114,6 +116,17 @@ class StoreTest(unittest.TestCase):
         store.add_limit_reading(self.con, T0 + timedelta(minutes=9), "seven_day", 40.0, T0 + timedelta(days=3))
 
         self.assertEqual(store.latest_limit_reading(self.con, "five_hour"), (T0 + timedelta(minutes=5), 12.5, reset))
+
+    def test_seeing_a_reading_again_moves_only_its_last_seen_time(self):
+        reset = T0 + timedelta(hours=5)
+        store.add_limit_reading(self.con, T0, "five_hour", 10.0, reset)
+
+        store.touch_limit_reading(self.con, "five_hour", T0 + timedelta(minutes=5))
+
+        self.assertEqual(store.latest_limit_reading(self.con, "five_hour"), (T0 + timedelta(minutes=5), 10.0, reset))
+        self.assertEqual(
+            self.con.execute('SELECT count(*), min(captured_at) = ? FROM limit_snapshot', [T0]).fetchone(), (1, True)
+        )
 
     def test_unknown_limit_window_is_rejected(self):
         with self.assertRaises(duckdb.ConstraintException):

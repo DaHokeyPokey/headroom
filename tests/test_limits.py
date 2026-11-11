@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest import mock
 
 from tests.test_archive import make_dir_link
 from usageapp import store
@@ -139,6 +140,55 @@ class LimitTrackerTest(unittest.TestCase):
         self.write(status(), written=later)
 
         self.assertEqual(self.tracker.refresh()["five_hour"].updated_at, later)
+
+    def test_restart_keeps_the_latest_time_an_unchanged_reading_was_seen(self):
+        later = datetime(2026, 11, 11, 10, 5, tzinfo=UTC)
+        self.write(status())
+        self.tracker.refresh()
+        self.write(status(), written=later)  # same values, written again
+        self.tracker.refresh()
+        self.path.unlink()
+
+        restarted = LimitTracker(self.con, self.path)
+
+        self.assertEqual(restarted.refresh()["five_hour"].updated_at, later)
+
+    def test_unreadable_status_file_keeps_last_values(self):
+        self.write(status())
+        self.tracker.refresh()
+
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            self.assertEqual(self.tracker.refresh(), GOOD)
+
+        self.assertTrue(self.tracker.file_found)
+
+    def test_status_file_that_cannot_be_checked_keeps_last_values(self):
+        self.write(status())
+        self.tracker.refresh()
+        real_stat = Path.stat
+
+        def denied_stat(path, *, follow_symlinks=True):
+            if path == self.path and follow_symlinks:  # lstat (the link check) still works
+                raise PermissionError("denied")
+            return real_stat(path, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(Path, "stat", denied_stat):
+            self.assertEqual(self.tracker.refresh(), GOOD)
+
+    def test_status_rewritten_while_being_read_keeps_last_values(self):
+        later = datetime(2026, 11, 11, 10, 5, tzinfo=UTC)
+        self.write(status())
+        self.tracker.refresh()
+        real_read_text = Path.read_text
+
+        def rewrite_then_read(path, *args, **kwargs):
+            self.write(status(five=50), written=later)  # statusline.js writes again after the time was taken
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", rewrite_then_read):
+            self.assertEqual(self.tracker.refresh(), GOOD)
+
+        self.assertEqual(self.tracker.refresh()["five_hour"], LimitReading(later, 50.0, GOOD["five_hour"].resets_at))
 
     def test_linked_status_file_is_refused(self):
         self.write(status())

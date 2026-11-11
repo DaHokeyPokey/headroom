@@ -35,16 +35,10 @@ class LimitTracker:
 
     def refresh(self) -> dict[str, LimitReading | None]:
         """The latest good reading per window. A passed reset time is still returned (D-026)."""
-        # A linked status file or .claude folder is refused, so it counts as not found.
-        if is_link(self._path) or is_link(self._path.parent):
-            self.file_found = False
+        snapshot = self._read()
+        if snapshot is None:
             return dict(self._last)
-        self.file_found = self._path.is_file()
-        try:
-            written = datetime.fromtimestamp(self._path.stat().st_mtime, UTC)
-            limits = json.loads(self._path.read_text(encoding="utf-8"))["rate_limits"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return dict(self._last)
+        written, limits = snapshot
         for window in WINDOWS:
             fresh = _reading(limits, window, written)
             if fresh is None:
@@ -52,8 +46,35 @@ class LimitTracker:
             last = self._last[window]
             if last is None or last[1:] != fresh[1:]:
                 store.add_limit_reading(self._con, written, window, fresh.used_percentage, fresh.resets_at)
+            elif fresh.updated_at != last.updated_at:
+                # Same values written again: store the newer time, so a restart shows it too (D-030).
+                store.touch_limit_reading(self._con, window, written)
             self._last[window] = fresh
         return dict(self._last)
+
+    def _read(self) -> tuple[datetime, object] | None:
+        """The file time and rate_limits from one whole version of the file, or None. Sets file_found."""
+        # A linked status file or .claude folder is refused, so it counts as not found.
+        if is_link(self._path) or is_link(self._path.parent):
+            self.file_found = False
+            return None
+        try:
+            before = self._path.stat()
+            text = self._path.read_text(encoding="utf-8")
+            after = self._path.stat()
+        except FileNotFoundError:
+            self.file_found = False
+            return None
+        except (OSError, ValueError):  # there, but not readable right now
+            self.file_found = True
+            return None
+        self.file_found = True
+        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+            return None  # rewritten while being read; the next refresh gets one whole version
+        try:
+            return datetime.fromtimestamp(before.st_mtime, UTC), json.loads(text)["rate_limits"]
+        except (ValueError, KeyError, TypeError):
+            return None
 
 
 def _stored(con: duckdb.DuckDBPyConnection, window: str) -> LimitReading | None:
