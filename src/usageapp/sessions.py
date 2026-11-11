@@ -2,10 +2,14 @@
 
 import json
 import logging
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
 log = logging.getLogger(__name__)
+
+MAX_COUNT = 2**63 - 1  # largest value DuckDB's BIGINT holds
 
 # In TokenRow order: input, output, cache write, cache read.
 USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -29,7 +33,7 @@ class TokenRow(NamedTuple):
 class SessionFile(NamedTuple):
     rows: list[TokenRow]
     problems: int  # lines that failed the format check (D-022)
-    cwd: str | None  # last working folder seen, used to show the project's real path
+    cwd: str | None  # the project's own folder path, if any line recorded it (CSC-006)
 
 
 def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
@@ -40,28 +44,32 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
     cwd = None
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
-            if not line.endswith("\n"):
-                break  # cut off mid-write; the next archive copy completes it (CSC-004)
             if not line.strip():
                 continue
             try:
                 entry = json.loads(line)
             except ValueError:
-                problems += 1
+                # Only the last line can lack a newline. Cut off mid-write, it is skipped without counting
+                # and read in full after the next archive copy (CSC-004). A complete one parses and is kept.
+                if line.endswith("\n"):
+                    problems += 1
                 continue
             if not isinstance(entry, dict):
                 problems += 1
                 continue
-            if isinstance(entry.get("cwd"), str):
-                cwd = entry["cwd"]
+            if cwd is None and isinstance(entry.get("cwd"), str) and project_folder_name(entry["cwd"]) == project:
+                cwd = entry["cwd"]  # the project's own folder; later lines can be in a subfolder
             message = entry.get("message")
             if entry.get("type") != "assistant" or (isinstance(message, dict) and message.get("model") == "<synthetic>"):
                 continue  # Claude Code's own placeholder replies carry no tokens and no request ID
             row = _token_row(entry, project)
             if row is None:
                 problems += 1
-            else:
-                rows.setdefault((row.message_id, row.request_id), row)  # usage repeats per response (D-017)
+                continue
+            # A response's usage repeats, and early records can hold partial counts, so keep the most complete (D-017).
+            key = (row.message_id, row.request_id)
+            if key not in rows or sum(row[6:]) > sum(rows[key][6:]):
+                rows[key] = row
     if problems:
         log.warning("%d line(s) in %s failed the format check", problems, path.name)
     return SessionFile(list(rows.values()), problems, cwd)
@@ -74,7 +82,19 @@ def _token_row(entry: dict, project: str) -> TokenRow | None:
         return None
     ids = (message.get("id"), entry.get("requestId"), entry.get("timestamp"), entry.get("sessionId"), message.get("model"))
     tokens = tuple(message["usage"].get(field) for field in USAGE_FIELDS)
-    if not all(isinstance(v, str) and v for v in ids) or not all(type(v) is int and v >= 0 for v in tokens):
+    if not all(isinstance(v, str) and v for v in ids) or not all(type(v) is int and 0 <= v <= MAX_COUNT for v in tokens):
         return None
     message_id, request_id, timestamp, session_id, model = ids
-    return TokenRow(message_id, request_id, timestamp, session_id, project, model, *tokens)
+    # One bad value would make DuckDB reject the whole batch, so the timestamp is checked and stored in one ISO form.
+    try:
+        when = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    return TokenRow(message_id, request_id, when.isoformat(), session_id, project, model, *tokens)
+
+
+def project_folder_name(cwd: str) -> str:
+    """The folder name Claude Code gives a project: its path with every non-alphanumeric character turned into "-"."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)

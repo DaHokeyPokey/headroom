@@ -41,6 +41,25 @@ class StoreTest(unittest.TestCase):
 
         self.assertEqual(self.con.execute("SELECT count(*) FROM token_usage").fetchone()[0], 2)
 
+    def test_most_complete_usage_is_kept_across_imports(self):
+        store.add_token_rows(self.con, [row(tokens=(1, 1, 0, 0)), row(tokens=(1, 10, 0, 0))])  # one batch
+        self.assertEqual(store.token_totals(self.con), (1, 10, 0, 0, 11))
+
+        store.add_token_rows(self.con, [row(tokens=(1, 1, 0, 0))])  # an older, partial record later
+        self.assertEqual(store.token_totals(self.con), (1, 10, 0, 0, 11))
+
+        store.add_token_rows(self.con, [row(tokens=(1, 25, 0, 0))])  # a more complete record later
+        self.assertEqual(store.token_totals(self.con), (1, 25, 0, 0, 26))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM token_usage").fetchone()[0], 1)
+
+    def test_largest_counts_do_not_overflow_totals(self):
+        big = 2**63 - 1
+        store.add_token_rows(self.con, [row(tokens=(big, big, big, big)), row(msg="msg_2", tokens=(big, 0, 0, 0))])
+
+        self.assertEqual(store.token_totals(self.con), (2 * big, big, big, big, 5 * big))
+        self.assertEqual(store.tokens_by_project(self.con)[0][-1], 5 * big)
+        self.assertEqual(store.tokens_by_day(self.con)[0][-1], 5 * big)
+
     def test_empty_store_totals_are_zero(self):
         store.add_token_rows(self.con, [])
 

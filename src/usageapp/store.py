@@ -4,13 +4,12 @@ Token rows can be rebuilt from the archive, but limit history cannot, so tables 
 only ever created if missing, never dropped.
 """
 
-import re
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import duckdb
 
-from usageapp.sessions import TokenRow
+from usageapp.sessions import TokenRow, project_folder_name
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS token_usage (
@@ -39,17 +38,31 @@ CREATE TABLE IF NOT EXISTS project (
 """
 
 # Headline total (D-032): every count, so per-project and per-day totals add up to it.
+# It adds the per-category sums, which DuckDB keeps as HUGEINT, so large counts cannot overflow.
 SUMS = """
     coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0),
     coalesce(sum(cache_write_tokens), 0), coalesce(sum(cache_read_tokens), 0),
-    coalesce(sum(input_tokens + output_tokens + cache_write_tokens + cache_read_tokens), 0)
+    coalesce(sum(input_tokens), 0) + coalesce(sum(output_tokens), 0)
+        + coalesce(sum(cache_write_tokens), 0) + coalesce(sum(cache_read_tokens), 0)
 """
 
+COUNTS = ("input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens")
+
+
+def _total(table: str) -> str:
+    return " + ".join(f"{table}.{count}::HUGEINT" for count in COUNTS)
+
+
 # One statement for the whole batch: DuckDB runs executemany row by row, which is slow for all-time imports.
+# Early records of a response can hold partial counts, so each pair keeps its most complete record
+# (largest total), within the batch and against the stored row (D-017).
 INSERT_ROWS = (
-    "INSERT OR IGNORE INTO token_usage SELECT DISTINCT ON (message_id, request_id) * FROM (SELECT "
+    "INSERT INTO token_usage SELECT DISTINCT ON (message_id, request_id) * FROM (SELECT "
     + ", ".join(f"unnest(?) AS {field}" for field in TokenRow._fields)
-    + ")"
+    + f") AS batch ORDER BY message_id, request_id, {_total('batch')} DESC"
+    + " ON CONFLICT (message_id, request_id) DO UPDATE SET "
+    + ", ".join(f"{count} = excluded.{count}" for count in COUNTS)
+    + f" WHERE {_total('excluded')} > {_total('token_usage')}"
 )
 
 
@@ -61,7 +74,7 @@ def connect(path: Path) -> duckdb.DuckDBPyConnection:
 
 
 def add_token_rows(con: duckdb.DuckDBPyConnection, rows: list[TokenRow]) -> None:
-    """Store rows, ignoring any message ID and request ID pair already stored (D-017)."""
+    """Store rows, one per message ID and request ID pair, keeping the most complete record (D-017)."""
     if rows:
         con.execute(INSERT_ROWS, [list(column) for column in zip(*rows)])
 
@@ -88,8 +101,7 @@ def tokens_by_project(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str | N
 
 def save_project_cwd(con: duckdb.DuckDBPyConnection, project: str, cwd: str | None) -> None:
     """Keep the project's real path, but only when it is the folder Claude Code named the project after (CSC-006)."""
-    # Claude Code names each project folder after its path with every non-alphanumeric character turned into "-".
-    if cwd and re.sub(r"[^A-Za-z0-9]", "-", cwd) == project:
+    if cwd and project_folder_name(cwd) == project:
         con.execute("INSERT OR REPLACE INTO project VALUES (?, ?)", [project, cwd])
 
 

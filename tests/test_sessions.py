@@ -32,7 +32,8 @@ def assistant(msg_id="msg_1", req_id="req_1", model="claude-test", **extra_usage
     }
 
 
-ROW = TokenRow("msg_1", "req_1", "2026-11-11T10:00:00.000Z", "sess-1", "proj-a", "claude-test", 10, 20, 30, 40)
+# Timestamps are checked and stored in one ISO form, so DuckDB never rejects a batch over one.
+ROW = TokenRow("msg_1", "req_1", "2026-11-11T10:00:00+00:00", "sess-1", "proj-a", "claude-test", 10, 20, 30, 40)
 
 
 class ReadTokenRowsTest(unittest.TestCase):
@@ -75,13 +76,42 @@ class ReadTokenRowsTest(unittest.TestCase):
         no_usage = assistant(msg_id="msg_4")
         del no_usage["message"]["usage"]
         negative = assistant(msg_id="msg_5", output_tokens=-1)
+        too_big = assistant(msg_id="msg_6", output_tokens=2**63)  # past DuckDB's BIGINT
+        bad_time = assistant(msg_id="msg_7")
+        bad_time["timestamp"] = "not a date"
+        no_zone = assistant(msg_id="msg_8")
+        no_zone["timestamp"] = "2026-11-11T10:00:00"
 
         with self.assertLogs(sessions.log, "WARNING") as logs:
-            result = self.read("not json\n", "[1, 2]\n", missing_request, text_tokens, no_usage, negative, assistant())
+            result = self.read(
+                "not json\n",
+                "[1, 2]\n",
+                missing_request,
+                text_tokens,
+                no_usage,
+                negative,
+                too_big,
+                bad_time,
+                no_zone,
+                assistant(),
+            )
 
         self.assertEqual(result.rows, [ROW])
-        self.assertEqual(result.problems, 6)
-        self.assertEqual(logs.output, ["WARNING:usageapp.sessions:6 line(s) in sess-1.jsonl failed the format check"])
+        self.assertEqual(result.problems, 9)
+        self.assertEqual(logs.output, ["WARNING:usageapp.sessions:9 line(s) in sess-1.jsonl failed the format check"])
+
+    def test_largest_valid_count_is_kept(self):
+        result = self.read(assistant(input_tokens=2**63 - 1))
+
+        self.assertEqual(result.rows[0].input_tokens, 2**63 - 1)
+        self.assertEqual(result.problems, 0)
+
+    def test_most_complete_usage_is_kept_for_each_pair(self):
+        partial, final = assistant(output_tokens=1), assistant(output_tokens=20)
+
+        for order in ([partial, final], [final, partial]):
+            with self.subTest(first_output=order[0]["message"]["usage"]["output_tokens"]):
+                self.assertEqual(self.read(*order).rows, [ROW])
 
     def test_unknown_fields_are_ignored(self):
         line = assistant(server_tool_use={"web_search_requests": 1})
@@ -108,6 +138,14 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.rows, [ROW])
         self.assertEqual(result.problems, 0)
 
+    def test_complete_last_line_without_newline_is_kept(self):
+        last = json.dumps(assistant(msg_id="msg_2", req_id="req_2"))  # valid JSON, no trailing newline
+
+        result = self.read(assistant(), last)
+
+        self.assertEqual([r.message_id for r in result.rows], ["msg_1", "msg_2"])
+        self.assertEqual(result.problems, 0)
+
     def test_synthetic_lines_are_skipped_and_not_counted(self):
         synthetic = assistant(model="<synthetic>")
         del synthetic["requestId"]
@@ -117,12 +155,18 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.rows, [])
         self.assertEqual(result.problems, 0)
 
-    def test_last_cwd_is_returned(self):
-        later = {"type": "user", "cwd": "D:\\made\\up\\later", "message": {"content": "hi"}}
+    def test_cwd_matching_the_project_folder_is_returned(self):
+        root = {"type": "user", "cwd": "D:\\made\\up", "message": {"content": "hi"}}
+        sub = {"type": "user", "cwd": "D:\\made\\up\\sub", "message": {"content": "hi"}}
 
-        result = self.read(assistant(), later)
+        for order in ([root, sub], [sub, root]):
+            with self.subTest(first=order[0]["cwd"]):
+                self.assertEqual(self.read(*order, rel="D--made-up/sess-1.jsonl").cwd, "D:\\made\\up")
 
-        self.assertEqual(result.cwd, "D:\\made\\up\\later")
+    def test_no_matching_cwd_returns_none(self):
+        other = {"type": "user", "cwd": "D:\\somewhere\\else", "message": {"content": "hi"}}
+
+        self.assertIsNone(self.read(other, rel="D--made-up/sess-1.jsonl").cwd)
 
 
 if __name__ == "__main__":
