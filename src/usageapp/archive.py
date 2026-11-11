@@ -52,6 +52,11 @@ def _log_walk_error(exc: OSError) -> None:
 
 def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
     dest = archive / rel
+    # A junction inside the archive could send transcripts, which may hold secrets, outside it,
+    # so the folders are checked before anything at the destination is read.
+    if any(is_link(archive.joinpath(*rel.parts[:i])) for i in range(1, len(rel.parts))):
+        log.warning("Could not archive %s: an archive folder is a link", src.name)
+        return False
     src_stat = src.stat()
     try:
         dest_stat = dest.stat()
@@ -62,16 +67,15 @@ def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
             return False
         if src_stat.st_size < dest_stat.st_size:
             return _kept_longer(src)  # checked first too, so a smaller source is not copied on every run
-    # A junction inside the archive could send transcripts, which may hold secrets, outside it.
-    if any(is_link(archive.joinpath(*rel.parts[:i])) for i in range(1, len(rel.parts))):
-        log.warning("Could not archive %s: an archive folder is a link", src.name)
-        return False
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # A fixed temp name means a copy cut off by a crash is overwritten by the next run.
+    # A fixed temp name means a copy cut off by a crash is replaced by the next run. The leftover is
+    # removed first (unlink deletes a link itself, never its target) and the file is then created
+    # exclusively ("x"), so a link planted at the temp path is never followed.
     tmp = dest.with_name(dest.name + ".tmp")
+    tmp.unlink(missing_ok=True)
     try:
         # A plain byte copy: copy2 would also carry a read-only flag that blocks later replaces.
-        with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+        with open(src, "rb") as fsrc, open(tmp, "xb") as fdst:
             shutil.copyfileobj(fsrc, fdst)
             fdst.flush()
             # On disk before the replace, so a power cut cannot leave a zero-filled copy that looks unchanged.

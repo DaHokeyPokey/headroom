@@ -269,6 +269,47 @@ class ArchiveSessionsTest(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.archived("q/t.jsonl"), LINE)
 
+    def test_staging_link_left_behind_is_not_followed(self):
+        self.write("p/s.jsonl")
+        outside = self.root / "outside.txt"
+        outside.write_text("untouched", encoding="utf-8")
+        (self.archive / "p").mkdir(parents=True)
+        try:
+            os.symlink(outside, self.archive / "p" / "s.jsonl.tmp")
+        except OSError:
+            self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        self.assertEqual(self.run_archive(), 1)
+
+        self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+        self.assertFalse(os.path.lexists(self.archive / "p" / "s.jsonl.tmp"))
+
+    def test_staging_file_left_by_a_crash_is_replaced(self):
+        self.write("p/s.jsonl")
+        (self.archive / "p").mkdir(parents=True)
+        (self.archive / "p" / "s.jsonl.tmp").write_text("half a copy", encoding="utf-8")
+
+        self.assertEqual(self.run_archive(), 1)
+
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+        self.assertEqual([p.name for p in (self.archive / "p").iterdir()], ["s.jsonl"])
+
+    def test_linked_archive_folder_is_checked_before_reading_the_copy(self):
+        src = self.write("p/s.jsonl")
+        outside = self.root / "outside"
+        outside.mkdir()
+        twin = outside / "s.jsonl"  # looks exactly like an up-to-date archived copy
+        twin.write_bytes(src.read_bytes())
+        os.utime(twin, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
+        self.archive.mkdir()
+        make_dir_link(outside, self.archive / "p")
+
+        with self.assertLogs(archive.log, "WARNING") as logs:
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertIn("WARNING:usageapp.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
+
     @unittest.skipUnless(os.name == "nt", "junctions exist only on Windows")
     def test_junctions_are_skipped(self):
         import _winapi  # CPython's own tests create junctions this way; no admin needed
