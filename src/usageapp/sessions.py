@@ -57,7 +57,7 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
             if not isinstance(entry, dict):
                 problems += 1
                 continue
-            if cwd is None and isinstance(entry.get("cwd"), str) and project_folder_name(entry["cwd"]) == project:
+            if cwd is None and _storable(entry.get("cwd")) and project_folder_name(entry["cwd"]) == project:
                 cwd = entry["cwd"]  # the project's own folder; later lines can be in a subfolder
             message = entry.get("message")
             if entry.get("type") != "assistant" or (isinstance(message, dict) and message.get("model") == "<synthetic>"):
@@ -82,7 +82,7 @@ def _token_row(entry: dict, project: str) -> TokenRow | None:
         return None
     ids = (message.get("id"), entry.get("requestId"), entry.get("timestamp"), entry.get("sessionId"), message.get("model"))
     tokens = tuple(message["usage"].get(field) for field in USAGE_FIELDS)
-    if not all(isinstance(v, str) and v for v in ids) or not all(type(v) is int and 0 <= v <= MAX_COUNT for v in tokens):
+    if not all(_storable(v) for v in ids) or not all(type(v) is int and 0 <= v <= MAX_COUNT for v in tokens):
         return None
     message_id, request_id, timestamp, session_id, model = ids
     # One bad value would make DuckDB reject the whole batch, so the timestamp is checked and stored in one ISO form.
@@ -93,6 +93,18 @@ def _token_row(entry: dict, project: str) -> TokenRow | None:
     if when.tzinfo is None:
         return None
     return TokenRow(message_id, request_id, when.isoformat(), session_id, project, model, *tokens)
+
+
+def _storable(value: object) -> bool:
+    """Non-empty text DuckDB can store. A lone surrogate (valid escaped JSON) cannot be encoded as UTF-8
+    and would make DuckDB reject the whole batch."""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def project_folder_name(cwd: str) -> str:

@@ -100,6 +100,19 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.problems, 9)
         self.assertEqual(logs.output, ["WARNING:usageapp.sessions:9 line(s) in sess-1.jsonl failed the format check"])
 
+    def test_text_that_cannot_be_stored_is_counted(self):
+        # json.dumps escapes the lone surrogate, and json.loads turns it back into text UTF-8 cannot encode.
+        with self.assertLogs(sessions.log, "WARNING"):
+            result = self.read(assistant(msg_id="\ud800"), assistant())
+
+        self.assertEqual(result.rows, [ROW])
+        self.assertEqual(result.problems, 1)
+
+    def test_cwd_that_cannot_be_stored_is_not_returned(self):
+        odd = {"type": "user", "cwd": "D:\\made\\up\ud800", "message": {"content": "hi"}}
+
+        self.assertIsNone(self.read(odd, rel="D--made-up-/sess-1.jsonl").cwd)
+
     def test_largest_valid_count_is_kept(self):
         result = self.read(assistant(input_tokens=2**63 - 1))
 
