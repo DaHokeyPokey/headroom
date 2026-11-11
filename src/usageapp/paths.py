@@ -6,13 +6,22 @@ from pathlib import Path
 
 
 def is_link(path: Path) -> bool:
-    """True for symlinks, junctions, and other reparse points, or when it cannot tell. False when missing."""
+    """True for symlinks, junctions, and other reparse points, or when it cannot tell. False when missing.
+
+    "Cannot tell" counts as a link, which is the safe answer where a link is refused or skipped. Code that
+    already has lstat metadata should use is_link_entry, so a failed second lookup cannot change the answer.
+    """
     try:
         st = path.lstat()
     except FileNotFoundError:
         return False
     except OSError:
         return True
+    return is_link_entry(st)
+
+
+def is_link_entry(st: os.stat_result) -> bool:
+    """True when lstat metadata shows a symlink, junction, or other reparse point."""
     reparse = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     return stat.S_ISLNK(st.st_mode) or bool(reparse)
 

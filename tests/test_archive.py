@@ -131,6 +131,46 @@ class ArchiveSessionsTest(unittest.TestCase):
         self.assertEqual(self.archived("p/s.jsonl"), LINE * 2)
         self.assertEqual([p.name for p in (self.archive / "p").iterdir()], ["s.jsonl"])
 
+    def test_failed_link_lookup_does_not_hide_the_longer_copy(self):
+        src = self.write("p/s.jsonl", LINE * 2)
+        self.run_archive()
+        with src.open("a", encoding="utf-8") as f:
+            f.write(LINE)  # grown, so a copy starts
+        dest = self.archive / "p" / "s.jsonl"
+        real_is_link = archive.is_link
+
+        def shrunk_copy(_fsrc, fdst):
+            fdst.write(LINE.encode())  # the source was cut down while it was being copied
+
+        with (
+            mock.patch.object(archive.shutil, "copyfileobj", side_effect=shrunk_copy),
+            # is_link answers True when it cannot read metadata, as on an access error
+            mock.patch.object(archive, "is_link", side_effect=lambda p: p == dest or real_is_link(p)),
+            self.assertLogs(archive.log, "WARNING"),
+        ):
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertEqual(self.archived("p/s.jsonl"), LINE * 2)
+
+    def test_archived_entry_that_cannot_be_inspected_is_left_alone(self):
+        src = self.write("p/s.jsonl")
+        self.run_archive()
+        with src.open("a", encoding="utf-8") as f:
+            f.write(LINE)
+        dest = self.archive / "p" / "s.jsonl"
+        real_lstat = Path.lstat
+
+        def denied(path):
+            if path == dest:
+                raise PermissionError("denied")
+            return real_lstat(path)
+
+        with mock.patch.object(Path, "lstat", denied), self.assertLogs(archive.log, "WARNING") as logs:
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not archive s.jsonl: PermissionError"])
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+
     def test_archive_runs_one_at_a_time(self):
         self.write("p/s.jsonl")
 

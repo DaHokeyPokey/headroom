@@ -11,7 +11,7 @@ import stat
 import threading
 from pathlib import Path
 
-from usageapp.paths import is_link
+from usageapp.paths import is_link, is_link_entry
 
 log = logging.getLogger(__name__)
 
@@ -95,13 +95,14 @@ def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
 
 
 def _archived(dest: Path) -> os.stat_result | None:
-    """The archived entry's metadata, read without following links. None when there is no copy yet, or when
-    the entry is a link: the real copy replaces it, because os.replace swaps the link itself, never its target."""
+    """The archived entry's metadata, read once without following links. None when there is no copy yet, or when
+    the entry is a link: the real copy replaces it, because os.replace swaps the link itself, never its target.
+    Any other metadata error stops the copy, so a longer archived copy is never mistaken for a missing one."""
     try:
         entry = dest.lstat()
     except FileNotFoundError:
         return None
-    return None if is_link(dest) else entry
+    return None if is_link_entry(entry) else entry
 
 
 def _kept_longer(src: Path) -> bool:
