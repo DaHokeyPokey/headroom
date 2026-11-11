@@ -1,0 +1,153 @@
+"""Limit reading tests. Temporary status files and databases only, never the real status file."""
+
+import json
+import os
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+
+from usageapp import store
+from usageapp.limits import LimitReading, LimitTracker
+
+WRITTEN = datetime(2026, 11, 11, 10, 0, tzinfo=UTC)  # the status file's modified time in these tests
+FIVE_RESET = 1794436200
+WEEK_RESET = 1794859200
+
+
+def status(five=17, week=31, five_reset=FIVE_RESET, week_reset=WEEK_RESET):
+    return {
+        "session_id": "made-up",
+        "rate_limits": {
+            "five_hour": {"used_percentage": five, "resets_at": five_reset},
+            "seven_day": {"used_percentage": week, "resets_at": week_reset},
+        },
+    }
+
+
+GOOD = {
+    "five_hour": LimitReading(WRITTEN, 17.0, datetime.fromtimestamp(FIVE_RESET, UTC)),
+    "seven_day": LimitReading(WRITTEN, 31.0, datetime.fromtimestamp(WEEK_RESET, UTC)),
+}
+
+
+class LimitTrackerTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "statusline-last.json"
+        self.con = store.connect(Path(tmp.name) / "usage.duckdb")
+        self.addCleanup(self.con.close)
+        self.tracker = LimitTracker(self.con, self.path)
+
+    def write(self, data, written=WRITTEN):
+        self.path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        os.utime(self.path, (written.timestamp(), written.timestamp()))
+
+    def snapshot_count(self):
+        return self.con.execute("SELECT count(*) FROM limit_snapshot").fetchone()[0]
+
+    def test_valid_data_returns_both_windows(self):
+        self.write(status())
+
+        self.assertEqual(self.tracker.refresh(), GOOD)
+        self.assertTrue(self.tracker.file_found)
+
+    def test_nothing_yet_returns_no_readings(self):
+        self.assertEqual(self.tracker.refresh(), {"five_hour": None, "seven_day": None})
+        self.assertFalse(self.tracker.file_found)
+
+    def test_missing_file_keeps_last_good_values(self):
+        self.write(status())
+        self.tracker.refresh()
+        self.path.unlink()
+
+        self.assertEqual(self.tracker.refresh(), GOOD)
+        self.assertFalse(self.tracker.file_found)
+
+    def test_partial_or_invalid_file_keeps_last_good_values(self):
+        self.write(status())
+        self.tracker.refresh()
+
+        for bad in ('{"rate_limits": {"five_hour": {"used_perc', "", "[]", "null", '{"rate_limits": []}'):
+            with self.subTest(bad=bad):
+                self.write(bad)
+                self.assertEqual(self.tracker.refresh(), GOOD)
+                self.assertTrue(self.tracker.file_found)
+
+    def test_file_without_rate_limits_keeps_last_good_values(self):
+        self.write(status())
+        self.tracker.refresh()
+        self.write({"session_id": "made-up"})
+
+        self.assertEqual(self.tracker.refresh(), GOOD)
+
+    def test_out_of_range_values_are_rejected(self):
+        self.write(status())
+        self.tracker.refresh()
+
+        bad_values = [
+            {"five": 101},
+            {"five": -1},
+            {"five": "17"},
+            {"five": True},
+            {"five": None},
+            {"five_reset": 0},
+            {"five_reset": "1794436200"},
+            {"five_reset": 10**20},
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                self.write(status(**bad), written=datetime(2026, 11, 11, 11, 0, tzinfo=UTC))
+                self.assertEqual(self.tracker.refresh()["five_hour"], GOOD["five_hour"])
+
+    def test_one_bad_window_does_not_block_the_other(self):
+        later = datetime(2026, 11, 11, 11, 0, tzinfo=UTC)
+        self.write(status())
+        self.tracker.refresh()
+        self.write(status(five=101, week=40), written=later)
+
+        readings = self.tracker.refresh()
+
+        self.assertEqual(readings["five_hour"], GOOD["five_hour"])
+        self.assertEqual(readings["seven_day"], LimitReading(later, 40.0, GOOD["seven_day"].resets_at))
+
+    def test_passed_reset_time_still_returns_last_reading(self):
+        self.write(status(five_reset=1))
+
+        self.assertEqual(self.tracker.refresh()["five_hour"].resets_at, datetime(1970, 1, 1, 0, 0, 1, tzinfo=UTC))
+
+    def test_snapshot_added_only_when_a_value_changes(self):
+        self.write(status())
+        self.tracker.refresh()
+        self.write(status(), written=datetime(2026, 11, 11, 10, 5, tzinfo=UTC))  # rewritten, same values
+        self.tracker.refresh()
+        self.tracker.refresh()
+        self.assertEqual(self.snapshot_count(), 2)
+
+        self.write(status(five=18), written=datetime(2026, 11, 11, 10, 9, tzinfo=UTC))
+        self.tracker.refresh()
+
+        self.assertEqual(self.snapshot_count(), 3)
+        self.assertEqual(store.latest_limit_reading(self.con, "five_hour")[1], 18.0)
+
+    def test_unchanged_value_still_updates_last_updated_time(self):
+        later = datetime(2026, 11, 11, 10, 5, tzinfo=UTC)
+        self.write(status())
+        self.tracker.refresh()
+        self.write(status(), written=later)
+
+        self.assertEqual(self.tracker.refresh()["five_hour"].updated_at, later)
+
+    def test_restart_returns_stored_readings(self):
+        self.write(status())
+        self.tracker.refresh()
+        self.path.unlink()
+
+        restarted = LimitTracker(self.con, self.path)
+
+        self.assertEqual(restarted.refresh(), GOOD)
+
+
+if __name__ == "__main__":
+    unittest.main()
