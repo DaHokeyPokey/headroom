@@ -259,6 +259,38 @@ class LimitTrackerTest(unittest.TestCase):
 
         self.assertEqual(tracker.file_state, "refused")
 
+    def test_claude_folder_that_cannot_be_inspected_is_unreadable(self):
+        self.write(status())
+        folder = self.path.parent
+        real_lstat = Path.lstat
+
+        def denied(path):
+            if path == folder:
+                raise PermissionError("denied")
+            return real_lstat(path)
+
+        with mock.patch.object(Path, "lstat", denied):
+            self.tracker.refresh()
+
+        self.assertEqual(self.tracker.file_state, "unreadable")
+
+    def test_status_file_is_inspected_once(self):
+        self.write(status())
+        real_lstat = Path.lstat
+        lookups = []
+
+        def second_lookup_denied(path):
+            if path == self.path:
+                lookups.append(path)
+                if len(lookups) > 1:
+                    raise PermissionError("denied")
+            return real_lstat(path)
+
+        with mock.patch.object(Path, "lstat", second_lookup_denied):
+            self.assertEqual(self.tracker.refresh(), GOOD)
+
+        self.assertEqual(self.tracker.file_state, "found")
+
     def test_restart_returns_stored_readings(self):
         self.write(status())
         self.tracker.refresh()

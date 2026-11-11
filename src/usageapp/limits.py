@@ -13,7 +13,7 @@ from typing import NamedTuple
 import duckdb
 
 from usageapp import store
-from usageapp.paths import is_link
+from usageapp.paths import is_link_entry
 
 WINDOWS = ("five_hour", "seven_day")
 
@@ -57,21 +57,7 @@ class LimitTracker:
 
     def _read(self) -> tuple[datetime, object] | None:
         """The file time and rate_limits from one whole version of the file, or None. Sets file_state."""
-        # The .claude folder is checked first, so a linked folder is refused even when the file is absent.
-        if is_link(self._path.parent):
-            self.file_state = "refused"
-            return None
-        try:
-            entry = self._path.lstat()
-        except FileNotFoundError:
-            self.file_state = "missing"
-            return None
-        except OSError:  # there, but cannot even be inspected
-            self.file_state = "unreadable"
-            return None
-        # Only a plain file is read: a linked file, or a folder at the path, is refused.
-        if is_link(self._path) or not stat.S_ISREG(entry.st_mode):
-            self.file_state = "refused"
+        if not self._inspect():
             return None
         try:
             before = self._path.stat()
@@ -90,6 +76,25 @@ class LimitTracker:
             return datetime.fromtimestamp(before.st_mtime, UTC), json.loads(text)["rate_limits"]
         except (ValueError, KeyError, TypeError):
             return None
+
+    def _inspect(self) -> bool:
+        """Check the .claude folder, then the status file, with one lstat each. True when the file can be read;
+        otherwise sets file_state. The folder goes first, so a linked folder is refused even when the file is
+        absent. Only confirmed links (or a non-file at the status path) are refused; an inspection error is
+        unreadable."""
+        for path in (self._path.parent, self._path):
+            try:
+                entry = path.lstat()
+            except FileNotFoundError:
+                self.file_state = "missing"
+                return False
+            except OSError:  # there, but cannot even be inspected
+                self.file_state = "unreadable"
+                return False
+            if is_link_entry(entry) or (path == self._path and not stat.S_ISREG(entry.st_mode)):
+                self.file_state = "refused"
+                return False
+        return True
 
 
 def _stored(con: duckdb.DuckDBPyConnection, window: str) -> LimitReading | None:
