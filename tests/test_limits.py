@@ -53,11 +53,11 @@ class LimitTrackerTest(unittest.TestCase):
         self.write(status())
 
         self.assertEqual(self.tracker.refresh(), GOOD)
-        self.assertTrue(self.tracker.file_found)
+        self.assertEqual(self.tracker.file_state, "found")
 
     def test_nothing_yet_returns_no_readings(self):
         self.assertEqual(self.tracker.refresh(), {"five_hour": None, "seven_day": None})
-        self.assertFalse(self.tracker.file_found)
+        self.assertEqual(self.tracker.file_state, "missing")
 
     def test_missing_file_keeps_last_good_values(self):
         self.write(status())
@@ -65,7 +65,7 @@ class LimitTrackerTest(unittest.TestCase):
         self.path.unlink()
 
         self.assertEqual(self.tracker.refresh(), GOOD)
-        self.assertFalse(self.tracker.file_found)
+        self.assertEqual(self.tracker.file_state, "missing")
 
     def test_partial_or_invalid_file_keeps_last_good_values(self):
         self.write(status())
@@ -75,7 +75,7 @@ class LimitTrackerTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.write(bad)
                 self.assertEqual(self.tracker.refresh(), GOOD)
-                self.assertTrue(self.tracker.file_found)
+                self.assertEqual(self.tracker.file_state, "found")
 
     def test_file_without_rate_limits_keeps_last_good_values(self):
         self.write(status())
@@ -171,7 +171,7 @@ class LimitTrackerTest(unittest.TestCase):
         with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
             self.assertEqual(self.tracker.refresh(), GOOD)
 
-        self.assertTrue(self.tracker.file_found)
+        self.assertEqual(self.tracker.file_state, "unreadable")
 
     def test_status_file_that_cannot_be_checked_keeps_last_values(self):
         self.write(status())
@@ -185,6 +185,28 @@ class LimitTrackerTest(unittest.TestCase):
 
         with mock.patch.object(Path, "stat", denied_stat):
             self.assertEqual(self.tracker.refresh(), GOOD)
+
+        self.assertEqual(self.tracker.file_state, "unreadable")
+
+    def test_status_path_that_cannot_be_inspected_is_unreadable_not_missing(self):
+        self.write(status())
+        real_stat = Path.stat
+
+        def denied_lstat(path, *, follow_symlinks=True):
+            if path == self.path and not follow_symlinks:  # the link check itself is denied
+                raise PermissionError("denied")
+            return real_stat(path, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(Path, "stat", denied_lstat):
+            self.tracker.refresh()
+
+        self.assertEqual(self.tracker.file_state, "unreadable")
+
+    def test_folder_at_status_path_is_refused(self):
+        self.path.mkdir()
+
+        self.assertEqual(self.tracker.refresh(), {"five_hour": None, "seven_day": None})
+        self.assertEqual(self.tracker.file_state, "refused")
 
     def test_status_rewritten_while_being_read_keeps_last_values(self):
         later = datetime(2026, 11, 11, 10, 5, tzinfo=UTC)
@@ -213,7 +235,7 @@ class LimitTrackerTest(unittest.TestCase):
             self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
 
         self.assertEqual(self.tracker.refresh(), GOOD)
-        self.assertFalse(self.tracker.file_found)
+        self.assertEqual(self.tracker.file_state, "refused")
 
     def test_linked_claude_folder_is_refused(self):
         real = self.path.parent / "real-claude"
@@ -224,7 +246,7 @@ class LimitTrackerTest(unittest.TestCase):
         tracker = LimitTracker(self.con, linked / "statusline-last.json")
 
         self.assertEqual(tracker.refresh(), {"five_hour": None, "seven_day": None})
-        self.assertFalse(tracker.file_found)
+        self.assertEqual(tracker.file_state, "refused")
 
     def test_restart_returns_stored_readings(self):
         self.write(status())

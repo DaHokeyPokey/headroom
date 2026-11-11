@@ -5,6 +5,7 @@ Anything that is not a valid reading keeps the last good one.
 """
 
 import json
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -29,7 +30,9 @@ class LimitTracker:
     def __init__(self, con: duckdb.DuckDBPyConnection, path: Path):
         self._con = con
         self._path = path
-        self.file_found = False  # Story 003 shows "statusline-last.json not found" when this is False (D-031)
+        # "found", "missing", "refused" (a link, or not a plain file) or "unreadable" (there, but cannot be
+        # inspected or read). Story 003 shows "statusline-last.json not found" only for "missing" (D-031).
+        self.file_state = "missing"
         # After a restart, the last stored readings stand until a good file is read.
         self._last = {window: _stored(con, window) for window in WINDOWS}
 
@@ -53,22 +56,30 @@ class LimitTracker:
         return dict(self._last)
 
     def _read(self) -> tuple[datetime, object] | None:
-        """The file time and rate_limits from one whole version of the file, or None. Sets file_found."""
-        # A linked status file or .claude folder is refused, so it counts as not found.
-        if is_link(self._path) or is_link(self._path.parent):
-            self.file_found = False
+        """The file time and rate_limits from one whole version of the file, or None. Sets file_state."""
+        try:
+            entry = self._path.lstat()
+        except FileNotFoundError:
+            self.file_state = "missing"
+            return None
+        except OSError:  # there, but cannot even be inspected
+            self.file_state = "unreadable"
+            return None
+        # Only a plain file is read: a linked file or .claude folder, or a folder at the path, is refused.
+        if is_link(self._path) or is_link(self._path.parent) or not stat.S_ISREG(entry.st_mode):
+            self.file_state = "refused"
             return None
         try:
             before = self._path.stat()
             text = self._path.read_text(encoding="utf-8")
             after = self._path.stat()
         except FileNotFoundError:
-            self.file_found = False
+            self.file_state = "missing"
             return None
-        except (OSError, ValueError):  # there, but not readable right now
-            self.file_found = True
+        except (OSError, ValueError):  # a plain file, but not readable right now
+            self.file_state = "unreadable"
             return None
-        self.file_found = True
+        self.file_state = "found"
         if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
             return None  # rewritten while being read; the next refresh gets one whole version
         try:
