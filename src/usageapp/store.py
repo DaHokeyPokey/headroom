@@ -55,15 +55,22 @@ def _total(table: str) -> str:
 
 
 # One statement for the whole batch: DuckDB runs executemany row by row, which is slow for all-time imports.
-# Early records of a response can hold partial counts, so each pair keeps its most complete record
-# (largest total), within the batch and against the stored row (D-017).
+# Early records of a response can hold partial counts, so each pair keeps its most complete record:
+# the largest total, and on a tie the earlier timestamp. The winner replaces the whole row. sessions.py
+# uses the same rule, so an incremental import and a clean rebuild store the same rows (D-017).
+NON_KEY = [field for field in TokenRow._fields if field not in ("message_id", "request_id")]
 INSERT_ROWS = (
     "INSERT INTO token_usage SELECT DISTINCT ON (message_id, request_id) * FROM (SELECT "
-    + ", ".join(f"unnest(?) AS {field}" for field in TokenRow._fields)
-    + f") AS batch ORDER BY message_id, request_id, {_total('batch')} DESC"
+    # The timestamp is cast here, so the tie-break and the update guard compare TIMESTAMPTZ values.
+    + ", ".join(
+        f"unnest(?)::TIMESTAMPTZ AS {field}" if field == "timestamp" else f"unnest(?) AS {field}"
+        for field in TokenRow._fields
+    )
+    + f") AS batch ORDER BY message_id, request_id, {_total('batch')} DESC, batch.timestamp"
     + " ON CONFLICT (message_id, request_id) DO UPDATE SET "
-    + ", ".join(f"{count} = excluded.{count}" for count in COUNTS)
+    + ", ".join(f"{field} = excluded.{field}" for field in NON_KEY)
     + f" WHERE {_total('excluded')} > {_total('token_usage')}"
+    + f" OR ({_total('excluded')} = {_total('token_usage')} AND excluded.timestamp < token_usage.timestamp)"
 )
 
 

@@ -54,6 +54,25 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.token_totals(self.con), (1, 25, 0, 0, 26))
         self.assertEqual(self.con.execute("SELECT count(*) FROM token_usage").fetchone()[0], 1)
 
+    def test_incremental_import_and_rebuild_store_the_same_rows(self):
+        partial = row(ts="2026-11-12T05:59:00+00:00", tokens=(1, 1, 0, 0))  # 23:59 on Nov 11 in Chicago
+        final = row(ts="2026-11-12T06:01:00+00:00", tokens=(1, 9, 0, 0))  # 00:01 on Nov 12 in Chicago
+        tied_later = row(ts="2026-11-12T06:05:00+00:00", tokens=(1, 9, 0, 0))  # same total, later
+        rebuilt = store.connect(self.path.with_name("rebuilt.duckdb"))
+        self.addCleanup(rebuilt.close)
+
+        for record in (partial, final, tied_later):  # one import per archive refresh
+            store.add_token_rows(self.con, [record])
+        store.add_token_rows(rebuilt, [tied_later, partial, final])  # a clean rebuild: one batch
+
+        def dump(con):
+            con.execute("SET TimeZone = 'America/Chicago'")
+            rows = con.execute("SELECT * EXCLUDE (timestamp), epoch(timestamp) FROM token_usage").fetchall()
+            return rows, store.tokens_by_day(con)
+
+        self.assertEqual(dump(self.con), dump(rebuilt))
+        self.assertEqual(dump(self.con)[1], [(date(2026, 11, 12), 1, 9, 0, 0, 10)])
+
     def test_largest_counts_do_not_overflow_totals(self):
         big = 2**63 - 1
         store.add_token_rows(self.con, [row(tokens=(big, big, big, big)), row(msg="msg_2", tokens=(big, 0, 0, 0))])

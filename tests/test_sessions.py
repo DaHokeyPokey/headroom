@@ -113,6 +113,18 @@ class ReadTokenRowsTest(unittest.TestCase):
 
         self.assertIsNone(self.read(odd, rel="D--made-up-/sess-1.jsonl").cwd)
 
+    def test_tie_keeps_the_earlier_record(self):
+        later = assistant()
+        later["timestamp"] = "2026-11-11T10:05:00.000Z"
+
+        self.assertEqual(self.read(later, assistant()).rows, [ROW])  # same counts; the earlier one comes second
+
+    def test_timestamps_are_stored_in_utc(self):
+        line = assistant()
+        line["timestamp"] = "2026-11-11T12:00:00+02:00"
+
+        self.assertEqual(self.read(line).rows, [ROW])
+
     def test_largest_valid_count_is_kept(self):
         result = self.read(assistant(input_tokens=2**63 - 1))
 

@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -68,7 +68,7 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
                 continue
             # A response's usage repeats, and early records can hold partial counts, so keep the most complete (D-017).
             key = (row.message_id, row.request_id)
-            if key not in rows or sum(row[6:]) > sum(rows[key][6:]):
+            if key not in rows or _better(row, rows[key]):
                 rows[key] = row
     if problems:
         log.warning("%d line(s) in %s failed the format check", problems, path.name)
@@ -92,7 +92,16 @@ def _token_row(entry: dict, project: str) -> TokenRow | None:
         return None
     if when.tzinfo is None:
         return None
-    return TokenRow(message_id, request_id, when.isoformat(), session_id, project, model, *tokens)
+    # Stored in UTC, so records are compared on the same clock.
+    return TokenRow(message_id, request_id, when.astimezone(UTC).isoformat(), session_id, project, model, *tokens)
+
+
+def _better(new: TokenRow, old: TokenRow) -> bool:
+    """The rule store.py uses too, so an incremental import and a clean rebuild keep the same record:
+    a larger total wins, and a tie goes to the earlier timestamp."""
+    if sum(new[6:]) != sum(old[6:]):
+        return sum(new[6:]) > sum(old[6:])
+    return datetime.fromisoformat(new.timestamp) < datetime.fromisoformat(old.timestamp)
 
 
 def _storable(value: object) -> bool:
