@@ -58,22 +58,30 @@ def _total(table: str) -> str:
 
 
 # One statement for the whole batch: DuckDB runs executemany row by row, which is slow for all-time imports.
-# Early records of a response can hold partial counts, so each pair keeps its most complete record:
-# the largest total, and on a tie the earlier timestamp. The winner replaces the whole row. sessions.py
-# uses the same rule, so an incremental import and a clean rebuild store the same rows (D-017).
+# Early records of a response can hold partial counts, so each pair keeps one record, chosen by the same
+# order as sessions._keep_first: the largest total, then the earliest timestamp, then the smallest remaining
+# fields in column order. The winner replaces the whole row, so an incremental import and a clean rebuild
+# store the same rows whatever the scan order (D-017).
 NON_KEY = [field for field in TokenRow._fields if field not in ("message_id", "request_id")]
+
+
+def _keep_first(table: str) -> str:
+    """SQL twin of sessions._keep_first: a row value that sorts the record to keep first."""
+    rest = ", ".join(f"{table}.{field}" for field in NON_KEY)
+    return f"ROW(-({_total(table)}), {rest})"
+
+
 INSERT_ROWS = (
     "INSERT INTO token_usage SELECT DISTINCT ON (message_id, request_id) * FROM (SELECT "
-    # The timestamp is cast here, so the tie-break and the update guard compare TIMESTAMPTZ values.
+    # The timestamp is cast here, so the ordering and the update guard compare TIMESTAMPTZ values.
     + ", ".join(
         f"unnest(?)::TIMESTAMPTZ AS {field}" if field == "timestamp" else f"unnest(?) AS {field}"
         for field in TokenRow._fields
     )
-    + f") AS batch ORDER BY message_id, request_id, {_total('batch')} DESC, batch.timestamp"
+    + f") AS batch ORDER BY message_id, request_id, {_keep_first('batch')}"
     + " ON CONFLICT (message_id, request_id) DO UPDATE SET "
     + ", ".join(f"{field} = excluded.{field}" for field in NON_KEY)
-    + f" WHERE {_total('excluded')} > {_total('token_usage')}"
-    + f" OR ({_total('excluded')} = {_total('token_usage')} AND excluded.timestamp < token_usage.timestamp)"
+    + f" WHERE {_keep_first('excluded')} < {_keep_first('token_usage')}"
 )
 
 

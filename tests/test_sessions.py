@@ -125,6 +125,45 @@ class ReadTokenRowsTest(unittest.TestCase):
 
         self.assertEqual(self.read(line).rows, [ROW])
 
+    def test_full_tie_keeps_the_same_record_in_either_order(self):
+        other = assistant(input_tokens=11, output_tokens=19)  # same pair, total, and timestamp as the default
+        other["sessionId"] = "sess-0"
+
+        self.assertEqual(self.read(assistant(), other).rows, self.read(other, assistant()).rows)
+
+    def test_timestamp_past_the_utc_range_is_counted(self):
+        early = assistant(msg_id="msg_0")
+        early["timestamp"] = "0001-01-01T00:30:00+01:00"  # parses, but falls before year 1 in UTC
+
+        with self.assertLogs(sessions.log, "WARNING"):
+            result = self.read(early, assistant())
+
+        self.assertEqual(result.rows, [ROW])
+        self.assertEqual(result.problems, 1)
+
+    def test_invalid_utf8_in_a_complete_line_is_counted(self):
+        path = self.archive / "proj-a" / "sess-1.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bad = json.dumps(assistant(msg_id="msg_X")).encode().replace(b"msg_X", b"msg_\xff") + b"\n"
+        path.write_bytes(bad + (json.dumps(assistant()) + "\n").encode())
+
+        with self.assertLogs(sessions.log, "WARNING"):
+            result = sessions.read_token_rows(self.archive, path)
+
+        self.assertEqual(result.rows, [ROW])
+        self.assertEqual(result.problems, 1)
+
+    def test_last_line_cut_off_mid_character_is_skipped(self):
+        path = self.archive / "proj-a" / "sess-1.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cut = '{"type": "assistant", "x": "é'.encode()[:-1]  # ends inside a two-byte character
+        path.write_bytes((json.dumps(assistant()) + "\n").encode() + cut)
+
+        result = sessions.read_token_rows(self.archive, path)
+
+        self.assertEqual(result.rows, [ROW])
+        self.assertEqual(result.problems, 0)
+
     def test_largest_valid_count_is_kept(self):
         result = self.read(assistant(input_tokens=2**63 - 1))
 

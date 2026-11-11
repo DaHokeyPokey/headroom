@@ -42,16 +42,23 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
     rows: dict[tuple[str, str], TokenRow] = {}
     problems = 0
     cwd = None
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+    with open(path, "rb") as f:
+        for raw in f:
+            # Only the last line can lack a newline. Cut off mid-write (even mid-character), it is skipped without
+            # counting and read in full after the next archive copy (CSC-004). A complete one decodes and is kept.
+            complete = raw.endswith(b"\n")
+            try:
+                line = raw.decode("utf-8")  # strict, so a bad byte cannot pass as a replacement character
+            except UnicodeDecodeError:
+                if complete:
+                    problems += 1
+                continue
             if not line.strip():
                 continue
             try:
                 entry = json.loads(line)
             except ValueError:
-                # Only the last line can lack a newline. Cut off mid-write, it is skipped without counting
-                # and read in full after the next archive copy (CSC-004). A complete one parses and is kept.
-                if line.endswith("\n"):
+                if complete:
                     problems += 1
                 continue
             if not isinstance(entry, dict):
@@ -85,23 +92,27 @@ def _token_row(entry: dict, project: str) -> TokenRow | None:
     if not all(_storable(v) for v in ids) or not all(type(v) is int and 0 <= v <= MAX_COUNT for v in tokens):
         return None
     message_id, request_id, timestamp, session_id, model = ids
-    # One bad value would make DuckDB reject the whole batch, so the timestamp is checked and stored in one ISO form.
+    # One bad value would make DuckDB reject the whole batch, so the timestamp is checked and stored in one
+    # ISO form, in UTC so records are compared on the same clock.
     try:
         when = datetime.fromisoformat(timestamp)
-    except ValueError:
+        if when.tzinfo is None:
+            return None
+        when = when.astimezone(UTC)
+    except (ValueError, OverflowError):  # unparseable, or outside the date range once moved to UTC
         return None
-    if when.tzinfo is None:
-        return None
-    # Stored in UTC, so records are compared on the same clock.
-    return TokenRow(message_id, request_id, when.astimezone(UTC).isoformat(), session_id, project, model, *tokens)
+    return TokenRow(message_id, request_id, when.isoformat(), session_id, project, model, *tokens)
 
 
 def _better(new: TokenRow, old: TokenRow) -> bool:
-    """The rule store.py uses too, so an incremental import and a clean rebuild keep the same record:
-    a larger total wins, and a tie goes to the earlier timestamp."""
-    if sum(new[6:]) != sum(old[6:]):
-        return sum(new[6:]) > sum(old[6:])
-    return datetime.fromisoformat(new.timestamp) < datetime.fromisoformat(old.timestamp)
+    """The rule store.py uses too, so an incremental import and a clean rebuild keep the same record."""
+    return _keep_first(new) < _keep_first(old)
+
+
+def _keep_first(row: TokenRow) -> tuple:
+    """Sorts the record to keep first: the largest total, then the earliest timestamp, then the smallest
+    remaining fields in column order, so even a full tie is settled the same way every time."""
+    return (-sum(row[6:]), datetime.fromisoformat(row.timestamp), *row[3:])
 
 
 def _storable(value: object) -> bool:
