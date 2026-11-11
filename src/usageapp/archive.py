@@ -1,0 +1,79 @@
+"""Copy Claude Code session files into the local archive. Never deletes from it.
+
+The archive can hold the only copy of a session after Claude Code removes it,
+so every copy goes through a temporary file and an atomic replace.
+"""
+
+import logging
+import os
+import shutil
+import stat
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+
+def archive_sessions(source: Path, archive: Path) -> int:
+    """Copy new or changed *.jsonl files from source into archive. Returns the number copied."""
+    copied = 0
+    for dirpath, dirnames, filenames in os.walk(source, onerror=_log_walk_error):
+        here = Path(dirpath)
+        # os.walk follows junctions on Windows, so linked folders are pruned here.
+        dirnames[:] = [d for d in dirnames if not _is_link(here / d)]
+        for name in filenames:
+            src = here / name
+            if not name.endswith(".jsonl") or _is_link(src):
+                continue
+            try:
+                if _copy_if_changed(src, archive / src.relative_to(source)):
+                    copied += 1
+            except OSError as exc:
+                # File names only: never log session contents.
+                log.warning("Could not archive %s: %s", name, type(exc).__name__)
+    log.info("Archived %d session file(s)", copied)
+    return copied
+
+
+def _is_link(path: Path) -> bool:
+    """True for symlinks, junctions, and other reparse points, or when it cannot tell."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return True
+    reparse = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISLNK(st.st_mode) or bool(reparse)
+
+
+def _log_walk_error(exc: OSError) -> None:
+    log.warning("Could not list %s: %s", Path(exc.filename or "").name, type(exc).__name__)
+
+
+def _copy_if_changed(src: Path, dest: Path) -> bool:
+    src_stat = src.stat()
+    try:
+        dest_stat = dest.stat()
+    except FileNotFoundError:
+        dest_stat = None
+    if dest_stat:
+        if (dest_stat.st_size, dest_stat.st_mtime_ns) == (src_stat.st_size, src_stat.st_mtime_ns):
+            return False
+        if src_stat.st_size < dest_stat.st_size:
+            # Archived lines are never thrown away, so a source that shrank keeps the longer copy.
+            log.warning("Kept the longer archived copy of %s", src.name)
+            return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # A fixed temp name means a copy cut off by a crash is overwritten by the next run.
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        # A plain byte copy: copy2 would also carry a read-only flag that blocks later replaces.
+        with open(src, "rb") as fsrc, open(tmp, "wb") as fdst:
+            shutil.copyfileobj(fsrc, fdst)
+            fdst.flush()
+            # On disk before the replace, so a power cut cannot leave a zero-filled copy that looks unchanged.
+            os.fsync(fdst.fileno())
+        # The source's time from before the copy: an append during the copy changes it, so the next run copies again.
+        os.utime(tmp, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True

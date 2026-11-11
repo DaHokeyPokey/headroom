@@ -1,0 +1,193 @@
+"""Archive tests. Temporary folders and made-up session files only."""
+
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from usageapp import archive
+
+LINE = '{"type": "made-up"}\n'
+
+
+class ArchiveSessionsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = self.root / "projects"
+        self.archive = self.root / "archive"
+        self.source.mkdir()
+
+    def write(self, rel, text=LINE):
+        path = self.source / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def run_archive(self):
+        return archive.archive_sessions(self.source, self.archive)
+
+    def archived(self, rel):
+        return (self.archive / rel).read_text(encoding="utf-8")
+
+    def make_outside_file(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "secret.jsonl").write_text(LINE, encoding="utf-8")
+        return outside
+
+    def test_copies_new_jsonl_files_with_same_relative_path(self):
+        self.write("proj-a/s1.jsonl")
+        self.write("proj-a/s1/subagents/agent-1.jsonl")
+        self.write("proj-a/notes.txt")
+
+        self.assertEqual(self.run_archive(), 2)
+        self.assertEqual(self.archived("proj-a/s1.jsonl"), LINE)
+        self.assertEqual(self.archived("proj-a/s1/subagents/agent-1.jsonl"), LINE)
+        self.assertFalse((self.archive / "proj-a/notes.txt").exists())
+
+    def test_unchanged_files_are_not_copied_again(self):
+        self.write("p/s.jsonl")
+        self.run_archive()
+
+        self.assertEqual(self.run_archive(), 0)
+
+    def test_grown_file_is_copied_again(self):
+        src = self.write("p/s.jsonl")
+        self.run_archive()
+        with src.open("a", encoding="utf-8") as f:
+            f.write('{"type": "more"}\n')
+
+        self.assertEqual(self.run_archive(), 1)
+        self.assertEqual(self.archived("p/s.jsonl"), src.read_text(encoding="utf-8"))
+
+    def test_same_size_file_with_new_time_is_copied_again(self):
+        src = self.write("p/s.jsonl")
+        self.run_archive()
+        src.write_text('{"type": "changed"}\n', encoding="utf-8")  # same length as LINE
+        later = src.stat().st_mtime_ns + 5_000_000_000
+        os.utime(src, ns=(later, later))
+
+        self.assertEqual(self.run_archive(), 1)
+        self.assertEqual(self.archived("p/s.jsonl"), '{"type": "changed"}\n')
+
+    def test_interrupted_copy_leaves_no_partial_file(self):
+        src = self.write("p/s.jsonl")
+        self.run_archive()
+        with src.open("a", encoding="utf-8") as f:
+            f.write('{"type": "more"}\n')
+        self.write("p/new.jsonl")  # never archived, so this one is a first copy
+
+        def partial_copy(_fsrc, fdst):
+            fdst.write(b"partial")
+            raise OSError("interrupted")
+
+        with (
+            mock.patch.object(archive.shutil, "copyfileobj", side_effect=partial_copy),
+            self.assertLogs(archive.log, "WARNING") as logs,
+        ):
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertCountEqual(
+            logs.output,
+            [
+                "WARNING:usageapp.archive:Could not archive new.jsonl: OSError",
+                "WARNING:usageapp.archive:Could not archive s.jsonl: OSError",
+            ],
+        )
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+        self.assertEqual([p.name for p in (self.archive / "p").iterdir()], ["s.jsonl"])
+
+    def test_failed_replace_keeps_old_copy(self):
+        src = self.write("p/s.jsonl")
+        self.run_archive()
+        with src.open("a", encoding="utf-8") as f:
+            f.write('{"type": "more"}\n')
+
+        with (
+            mock.patch.object(archive.os, "replace", side_effect=PermissionError("locked")),
+            self.assertLogs(archive.log, "WARNING"),
+        ):
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+        self.assertEqual([p.name for p in (self.archive / "p").iterdir()], ["s.jsonl"])
+
+    def test_copy_is_flushed_to_disk_before_replace(self):
+        self.write("p/s.jsonl")
+        calls = mock.Mock()
+        calls.fsync.side_effect = os.fsync
+        calls.replace.side_effect = os.replace
+
+        with (
+            mock.patch.object(archive.os, "fsync", calls.fsync),
+            mock.patch.object(archive.os, "replace", calls.replace),
+        ):
+            self.run_archive()
+
+        self.assertEqual([name for name, _args, _kwargs in calls.mock_calls], ["fsync", "replace"])
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+
+    def test_read_only_source_does_not_block_later_copies(self):
+        src = self.write("p/s.jsonl")
+        os.chmod(src, stat.S_IREAD)
+        self.run_archive()
+        os.chmod(src, stat.S_IREAD | stat.S_IWRITE)
+        with src.open("a", encoding="utf-8") as f:
+            f.write('{"type": "more"}\n')
+
+        self.assertEqual(self.run_archive(), 1)
+
+    def test_smaller_source_keeps_longer_archived_copy(self):
+        src = self.write("p/s.jsonl", LINE * 2)
+        self.run_archive()
+        src.write_text(LINE, encoding="utf-8")
+
+        with self.assertLogs(archive.log, "WARNING") as logs:
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Kept the longer archived copy of s.jsonl"])
+        self.assertEqual(self.archived("p/s.jsonl"), LINE * 2)
+
+    def test_unreadable_folder_is_logged(self):
+        with self.assertLogs(archive.log, "WARNING") as logs:
+            self.assertEqual(archive.archive_sessions(self.root / "missing", self.archive), 0)
+
+        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not list missing: FileNotFoundError"])
+
+    def test_removed_source_file_keeps_archived_copy(self):
+        src = self.write("p/s.jsonl")
+        self.run_archive()
+        src.unlink()
+
+        self.run_archive()
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+
+    def test_symlinks_are_skipped(self):
+        outside = self.make_outside_file()
+        (self.source / "p").mkdir()
+        try:
+            os.symlink(outside / "secret.jsonl", self.source / "p" / "link.jsonl")
+            os.symlink(outside, self.source / "linked-dir", target_is_directory=True)
+        except OSError:
+            self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [])
+
+    @unittest.skipUnless(os.name == "nt", "junctions exist only on Windows")
+    def test_junctions_are_skipped(self):
+        import _winapi  # CPython's own tests create junctions this way; no admin needed
+
+        outside = self.make_outside_file()
+        _winapi.CreateJunction(str(outside), str(self.source / "junction"))
+
+        self.assertEqual(self.run_archive(), 0)
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
