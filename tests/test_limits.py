@@ -153,6 +153,17 @@ class LimitTrackerTest(unittest.TestCase):
 
         self.assertEqual(restarted.refresh()["five_hour"].updated_at, later)
 
+    def test_restart_returns_the_newest_reading_when_file_times_tie(self):
+        self.write(status())  # 17% at WRITTEN
+        self.tracker.refresh()
+        self.write(status(five=40))  # 40% with the same file time
+        self.tracker.refresh()
+        self.path.unlink()
+
+        restarted = LimitTracker(self.con, self.path)
+
+        self.assertEqual(restarted.refresh()["five_hour"].used_percentage, 40.0)
+
     def test_unreadable_status_file_keeps_last_values(self):
         self.write(status())
         self.tracker.refresh()

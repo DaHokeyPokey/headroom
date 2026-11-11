@@ -33,7 +33,8 @@ class StoreTest(unittest.TestCase):
     def test_tables_match_the_plan(self):
         self.assertEqual(self.columns("token_usage"), list(TokenRow._fields))
         self.assertEqual(
-            self.columns("limit_snapshot"), ["captured_at", "window", "used_percentage", "resets_at", "last_seen_at"]
+            self.columns("limit_snapshot"),
+            ["captured_at", "window", "used_percentage", "resets_at", "last_seen_at", "id"],
         )
         self.assertEqual(self.columns("project"), ["project", "cwd"])
 
@@ -146,6 +147,20 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(
             self.con.execute('SELECT count(*), min(captured_at) = ? FROM limit_snapshot', [T0]).fetchone(), (1, True)
         )
+
+    def test_latest_reading_follows_storage_order_not_file_time(self):
+        reset = T0 + timedelta(hours=5)
+        store.add_limit_reading(self.con, T0, "five_hour", 17.0, reset)
+        store.add_limit_reading(self.con, T0, "five_hour", 40.0, reset)  # same file time
+        self.assertEqual(store.latest_limit_reading(self.con, "five_hour")[1], 40.0)
+
+        store.add_limit_reading(self.con, T0 - timedelta(minutes=1), "five_hour", 55.0, reset)  # file time went back
+        self.assertEqual(store.latest_limit_reading(self.con, "five_hour")[1], 55.0)
+
+        seen = T0 + timedelta(minutes=9)
+        store.touch_limit_reading(self.con, "five_hour", seen)
+        touched = self.con.execute("SELECT used_percentage FROM limit_snapshot WHERE last_seen_at = ?", [seen]).fetchall()
+        self.assertEqual(touched, [(55.0,)])
 
     def test_unknown_limit_window_is_rejected(self):
         with self.assertRaises(duckdb.ConstraintException):
