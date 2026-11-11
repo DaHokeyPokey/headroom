@@ -7,9 +7,10 @@ so every copy goes through a temporary file and an atomic replace.
 import logging
 import os
 import shutil
-import stat
 import threading
 from pathlib import Path
+
+from usageapp.paths import is_link
 
 log = logging.getLogger(__name__)
 
@@ -21,17 +22,22 @@ _run_lock = threading.Lock()
 def archive_sessions(source: Path, archive: Path) -> int:
     """Copy new or changed *.jsonl files from source into archive. Returns the number copied."""
     with _run_lock:
+        # Never read through a linked projects or .claude folder, or write through a linked archive or app folder.
+        for root in (source, source.parent, archive, archive.parent):
+            if is_link(root):
+                log.warning("Archive skipped: %s is a link", root.name)
+                return 0
         copied = 0
         for dirpath, dirnames, filenames in os.walk(source, onerror=_log_walk_error):
             here = Path(dirpath)
             # os.walk follows junctions on Windows, so linked folders are pruned here.
-            dirnames[:] = [d for d in dirnames if not _is_link(here / d)]
+            dirnames[:] = [d for d in dirnames if not is_link(here / d)]
             for name in filenames:
                 src = here / name
-                if not name.endswith(".jsonl") or _is_link(src):
+                if not name.endswith(".jsonl") or is_link(src):
                     continue
                 try:
-                    if _copy_if_changed(src, archive / src.relative_to(source)):
+                    if _copy_if_changed(src, archive, src.relative_to(source)):
                         copied += 1
                 except OSError as exc:
                     # File names only: never log session contents.
@@ -40,21 +46,12 @@ def archive_sessions(source: Path, archive: Path) -> int:
         return copied
 
 
-def _is_link(path: Path) -> bool:
-    """True for symlinks, junctions, and other reparse points, or when it cannot tell."""
-    try:
-        st = path.lstat()
-    except OSError:
-        return True
-    reparse = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    return stat.S_ISLNK(st.st_mode) or bool(reparse)
-
-
 def _log_walk_error(exc: OSError) -> None:
     log.warning("Could not list %s: %s", Path(exc.filename or "").name, type(exc).__name__)
 
 
-def _copy_if_changed(src: Path, dest: Path) -> bool:
+def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
+    dest = archive / rel
     src_stat = src.stat()
     try:
         dest_stat = dest.stat()
@@ -65,6 +62,10 @@ def _copy_if_changed(src: Path, dest: Path) -> bool:
             return False
         if src_stat.st_size < dest_stat.st_size:
             return _kept_longer(src)  # checked first too, so a smaller source is not copied on every run
+    # A junction inside the archive could send transcripts, which may hold secrets, outside it.
+    if any(is_link(archive.joinpath(*rel.parts[:i])) for i in range(1, len(rel.parts))):
+        log.warning("Could not archive %s: an archive folder is a link", src.name)
+        return False
     dest.parent.mkdir(parents=True, exist_ok=True)
     # A fixed temp name means a copy cut off by a crash is overwritten by the next run.
     tmp = dest.with_name(dest.name + ".tmp")

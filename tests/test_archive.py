@@ -13,6 +13,16 @@ from usageapp import archive
 LINE = '{"type": "made-up"}\n'
 
 
+def make_dir_link(target, link):
+    """A junction on Windows (no admin needed), a symlink elsewhere."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
 class ArchiveSessionsTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -210,6 +220,54 @@ class ArchiveSessionsTest(unittest.TestCase):
 
         self.assertEqual(self.run_archive(), 0)
         self.assertEqual(list(self.archive.rglob("*.jsonl")), [])
+
+    def test_linked_projects_folder_is_refused(self):
+        self.write("p/s.jsonl")
+        linked = self.root / "linked-projects"
+        make_dir_link(self.source, linked)
+
+        with self.assertLogs(archive.log, "WARNING") as logs:
+            self.assertEqual(archive.archive_sessions(linked, self.archive), 0)
+
+        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Archive skipped: linked-projects is a link"])
+        self.assertFalse(self.archive.exists())
+
+    def test_linked_claude_folder_is_refused(self):
+        real = self.root / "real-claude"
+        (real / "projects" / "p").mkdir(parents=True)
+        (real / "projects" / "p" / "s.jsonl").write_text(LINE, encoding="utf-8")
+        make_dir_link(real, self.root / "linked-claude")
+
+        with self.assertLogs(archive.log, "WARNING"):
+            self.assertEqual(archive.archive_sessions(self.root / "linked-claude" / "projects", self.archive), 0)
+
+        self.assertFalse(self.archive.exists())
+
+    def test_linked_archive_folder_is_refused(self):
+        self.write("p/s.jsonl")
+        outside = self.root / "outside"
+        outside.mkdir()
+        make_dir_link(outside, self.archive)
+
+        with self.assertLogs(archive.log, "WARNING"):
+            self.assertEqual(self.run_archive(), 0)
+
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_linked_folder_inside_archive_is_refused(self):
+        self.write("p/s.jsonl")
+        self.write("q/t.jsonl")
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.archive.mkdir()
+        make_dir_link(outside, self.archive / "p")
+
+        with self.assertLogs(archive.log, "WARNING") as logs:
+            self.assertEqual(self.run_archive(), 1)
+
+        self.assertIn("WARNING:usageapp.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.archived("q/t.jsonl"), LINE)
 
     @unittest.skipUnless(os.name == "nt", "junctions exist only on Windows")
     def test_junctions_are_skipped(self):

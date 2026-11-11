@@ -12,6 +12,7 @@ from typing import NamedTuple
 import duckdb
 
 from usageapp import store
+from usageapp.paths import is_link
 
 WINDOWS = ("five_hour", "seven_day")
 
@@ -34,6 +35,10 @@ class LimitTracker:
 
     def refresh(self) -> dict[str, LimitReading | None]:
         """The latest good reading per window. A passed reset time is still returned (D-026)."""
+        # A linked status file or .claude folder is refused, so it counts as not found.
+        if is_link(self._path) or is_link(self._path.parent):
+            self.file_found = False
+            return dict(self._last)
         self.file_found = self._path.is_file()
         try:
             written = datetime.fromtimestamp(self._path.stat().st_mtime, UTC)

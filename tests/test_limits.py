@@ -7,6 +7,7 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 
+from tests.test_archive import make_dir_link
 from usageapp import store
 from usageapp.limits import LimitReading, LimitTracker
 
@@ -138,6 +139,31 @@ class LimitTrackerTest(unittest.TestCase):
         self.write(status(), written=later)
 
         self.assertEqual(self.tracker.refresh()["five_hour"].updated_at, later)
+
+    def test_linked_status_file_is_refused(self):
+        self.write(status())
+        self.tracker.refresh()
+        other = self.path.with_name("other.json")
+        other.write_text(json.dumps(status(five=99)), encoding="utf-8")
+        self.path.unlink()
+        try:
+            os.symlink(other, self.path)
+        except OSError:
+            self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        self.assertEqual(self.tracker.refresh(), GOOD)
+        self.assertFalse(self.tracker.file_found)
+
+    def test_linked_claude_folder_is_refused(self):
+        real = self.path.parent / "real-claude"
+        real.mkdir()
+        (real / "statusline-last.json").write_text(json.dumps(status()), encoding="utf-8")
+        linked = self.path.parent / "linked-claude"
+        make_dir_link(real, linked)
+        tracker = LimitTracker(self.con, linked / "statusline-last.json")
+
+        self.assertEqual(tracker.refresh(), {"five_hour": None, "seven_day": None})
+        self.assertFalse(tracker.file_found)
 
     def test_restart_returns_stored_readings(self):
         self.write(status())
