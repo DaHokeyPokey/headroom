@@ -77,6 +77,15 @@ class LimitTrackerTest(unittest.TestCase):
                 self.assertEqual(self.tracker.refresh(), GOOD)
                 self.assertEqual(self.tracker.file_state, "found")
 
+    def test_deeply_nested_file_keeps_last_good_values(self):
+        self.write(status())
+        self.tracker.refresh()
+
+        self.write("[" * 100_000 + "]" * 100_000)  # json.loads raises RecursionError here, not ValueError
+
+        self.assertEqual(self.tracker.refresh(), GOOD)
+        self.assertEqual(self.tracker.file_state, "found")
+
     def test_file_without_rate_limits_keeps_last_good_values(self):
         self.write(status())
         self.tracker.refresh()

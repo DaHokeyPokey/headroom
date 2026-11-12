@@ -153,6 +153,15 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.rows, [ROW])
         self.assertEqual(result.problems, 1)
 
+    def test_deeply_nested_line_is_counted(self):
+        nested = "[" * 100_000 + "]" * 100_000 + "\n"  # json.loads raises RecursionError here, not ValueError
+
+        with self.assertLogs(sessions.log, "WARNING"):
+            result = self.read(nested, assistant())
+
+        self.assertEqual(result.rows, [ROW])
+        self.assertEqual(result.problems, 1)
+
     def test_last_line_cut_off_mid_character_is_skipped(self):
         path = self.archive / "proj-a" / "sess-1.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
