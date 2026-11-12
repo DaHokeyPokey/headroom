@@ -57,7 +57,7 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
                 continue
             try:
                 entry = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):  # very deep nesting raises RecursionError, not ValueError
                 if complete:
                     problems += 1
                 continue

@@ -74,7 +74,7 @@ class LimitTracker:
             return None  # rewritten while being read; the next refresh gets one whole version
         try:
             return datetime.fromtimestamp(before.st_mtime, UTC), json.loads(text)["rate_limits"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):  # very deep nesting raises RecursionError
             return None
 
     def _inspect(self) -> bool:
