@@ -4,7 +4,7 @@ A personal Windows desktop app for tracking Claude usage. It is planned to show 
 
 ## Status
 
-Early development. The main window and a styled Home page are built, but every number on screen is a hard-coded sample. The app does not read any real usage data yet.
+Early development. The main window and a styled Home page are built, but every number on screen is a hard-coded sample. The modules that archive sessions, read token counts, store them, and read limits are built and tested, but they are not connected to the window yet, so the app does not read any real usage data.
 
 ## Requirements
 
@@ -23,7 +23,18 @@ uv run python -m usageapp
 
 - `src/usageapp/window.py`: main window, pages, and the sample numbers
 - `src/usageapp/style.qss`: all colors, fonts, and rounded corners
-- `tests/`: tests, none yet
+- `src/usageapp/paths.py`: where session files and app data live, and the link check
+- `src/usageapp/archive.py`: copies Claude Code session files into the local archive, never deleting from it
+- `src/usageapp/sessions.py`: turns archived session files into token rows
+- `src/usageapp/store.py`: DuckDB tables and the queries behind the totals
+- `src/usageapp/limits.py`: reads the 5-hour and weekly limits from `statusline-last.json`
+- `tests/`: `unittest` tests that use only temporary folders and made-up data
+
+## Tests
+
+```text
+uv run python -m unittest discover -s tests
+```
 
 ## Keyboard
 

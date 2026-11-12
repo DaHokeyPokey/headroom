@@ -1,0 +1,157 @@
+"""Local DuckDB storage: token rows, limit readings, and project paths. No conversation text.
+
+Token rows can be rebuilt from the archive, but limit history cannot, so tables are
+only ever created if missing, never dropped.
+"""
+
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import duckdb
+
+from usageapp.sessions import TokenRow, project_folder_name
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS token_usage (
+    message_id VARCHAR NOT NULL,
+    request_id VARCHAR NOT NULL,
+    timestamp TIMESTAMPTZ NOT NULL,
+    session_id VARCHAR NOT NULL,
+    project VARCHAR NOT NULL,
+    model VARCHAR NOT NULL,
+    input_tokens BIGINT NOT NULL,
+    output_tokens BIGINT NOT NULL,
+    cache_write_tokens BIGINT NOT NULL,
+    cache_read_tokens BIGINT NOT NULL,
+    PRIMARY KEY (message_id, request_id)
+);
+CREATE SEQUENCE IF NOT EXISTS limit_snapshot_order;
+CREATE TABLE IF NOT EXISTS limit_snapshot (
+    captured_at TIMESTAMPTZ NOT NULL,
+    "window" VARCHAR NOT NULL CHECK ("window" IN ('five_hour', 'seven_day')),
+    used_percentage DOUBLE NOT NULL,
+    resets_at TIMESTAMPTZ NOT NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    -- Storage order. File times can tie or go backwards, so "latest" never relies on them.
+    id BIGINT PRIMARY KEY DEFAULT nextval('limit_snapshot_order')
+);
+CREATE TABLE IF NOT EXISTS project (
+    project VARCHAR PRIMARY KEY,
+    cwd VARCHAR NOT NULL
+);
+"""
+
+# Headline total (D-032): every count, so per-project and per-day totals add up to it.
+# It adds the per-category sums, which DuckDB keeps as HUGEINT, so large counts cannot overflow.
+SUMS = """
+    coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0),
+    coalesce(sum(cache_write_tokens), 0), coalesce(sum(cache_read_tokens), 0),
+    coalesce(sum(input_tokens), 0) + coalesce(sum(output_tokens), 0)
+        + coalesce(sum(cache_write_tokens), 0) + coalesce(sum(cache_read_tokens), 0)
+"""
+
+COUNTS = ("input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens")
+
+
+def _total(table: str) -> str:
+    return " + ".join(f"{table}.{count}::HUGEINT" for count in COUNTS)
+
+
+# One statement for the whole batch: DuckDB runs executemany row by row, which is slow for all-time imports.
+# Early records of a response can hold partial counts, so each pair keeps one record, chosen by the same
+# order as sessions._keep_first: the largest total, then the earliest timestamp, then the smallest remaining
+# fields in column order. The winner replaces the whole row, so an incremental import and a clean rebuild
+# store the same rows whatever the scan order (D-017).
+NON_KEY = [field for field in TokenRow._fields if field not in ("message_id", "request_id")]
+
+
+def _keep_first(table: str) -> str:
+    """SQL twin of sessions._keep_first: a row value that sorts the record to keep first."""
+    rest = ", ".join(f"{table}.{field}" for field in NON_KEY)
+    return f"ROW(-({_total(table)}), {rest})"
+
+
+INSERT_ROWS = (
+    "INSERT INTO token_usage SELECT DISTINCT ON (message_id, request_id) * FROM (SELECT "
+    # The timestamp is cast here, so the ordering and the update guard compare TIMESTAMPTZ values.
+    + ", ".join(
+        f"unnest(?)::TIMESTAMPTZ AS {field}" if field == "timestamp" else f"unnest(?) AS {field}"
+        for field in TokenRow._fields
+    )
+    + f") AS batch ORDER BY message_id, request_id, {_keep_first('batch')}"
+    + " ON CONFLICT (message_id, request_id) DO UPDATE SET "
+    + ", ".join(f"{field} = excluded.{field}" for field in NON_KEY)
+    + f" WHERE {_keep_first('excluded')} < {_keep_first('token_usage')}"
+)
+
+
+def connect(path: Path) -> duckdb.DuckDBPyConnection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(path))
+    con.execute(SCHEMA)
+    return con
+
+
+def add_token_rows(con: duckdb.DuckDBPyConnection, rows: list[TokenRow]) -> None:
+    """Store rows, one per message ID and request ID pair, keeping the most complete record (D-017)."""
+    if rows:
+        con.execute(INSERT_ROWS, [list(column) for column in zip(*rows)])
+
+
+def token_totals(con: duckdb.DuckDBPyConnection) -> tuple[int, int, int, int, int]:
+    """All-time input, output, cache write, cache read, and headline total."""
+    return con.execute(f"SELECT {SUMS} FROM token_usage").fetchone()
+
+
+def tokens_by_day(con: duckdb.DuckDBPyConnection) -> list[tuple[date, int, int, int, int, int]]:
+    """Per local calendar day: day, then the same five sums as token_totals."""
+    return con.execute(
+        f"SELECT CAST(timestamp AS DATE) AS day, {SUMS} FROM token_usage GROUP BY day ORDER BY day"
+    ).fetchall()
+
+
+def tokens_by_project(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str | None, int, int, int, int, int]]:
+    """Per project, largest first: folder name, its cwd if known, then the same five sums."""
+    return con.execute(
+        f"SELECT t.project, p.cwd, {SUMS} FROM token_usage t LEFT JOIN project p ON p.project = t.project"
+        " GROUP BY t.project, p.cwd ORDER BY 7 DESC, t.project"
+    ).fetchall()
+
+
+def save_project_cwd(con: duckdb.DuckDBPyConnection, project: str, cwd: str | None) -> None:
+    """Keep the project's real path, but only when it is the folder Claude Code named the project after (CSC-006)."""
+    if cwd and project_folder_name(cwd) == project:
+        con.execute("INSERT OR REPLACE INTO project VALUES (?, ?)", [project, cwd])
+
+
+def add_limit_reading(
+    con: duckdb.DuckDBPyConnection, captured_at: datetime, window: str, used_percentage: float, resets_at: datetime
+) -> None:
+    """Store a changed reading. captured_at is when the value changed; last_seen_at starts there too."""
+    con.execute(
+        'INSERT INTO limit_snapshot (captured_at, "window", used_percentage, resets_at, last_seen_at)'
+        " VALUES (?, ?, ?, ?, ?)",
+        [captured_at, window, used_percentage, resets_at, captured_at],
+    )
+
+
+def touch_limit_reading(con: duckdb.DuckDBPyConnection, window: str, seen_at: datetime) -> None:
+    """The newest reading was seen again unchanged: move only its last_seen_at, so history stays one row per change."""
+    con.execute(
+        'UPDATE limit_snapshot SET last_seen_at = ? WHERE id = (SELECT max(id) FROM limit_snapshot WHERE "window" = ?)',
+        [seen_at, window],
+    )
+
+
+def latest_limit_reading(con: duckdb.DuckDBPyConnection, window: str) -> tuple[datetime, float, datetime] | None:
+    """The newest reading for one window: last_seen_at, used_percentage, resets_at."""
+    # Read back as UTC wall time: returning TIMESTAMPTZ values to Python would need the pytz package.
+    found = con.execute(
+        "SELECT last_seen_at AT TIME ZONE 'UTC', used_percentage, resets_at AT TIME ZONE 'UTC'"
+        ' FROM limit_snapshot WHERE "window" = ? ORDER BY id DESC LIMIT 1',
+        [window],
+    ).fetchone()
+    if found is None:
+        return None
+    last_seen_at, used_percentage, resets_at = found
+    return last_seen_at.replace(tzinfo=UTC), used_percentage, resets_at.replace(tzinfo=UTC)
