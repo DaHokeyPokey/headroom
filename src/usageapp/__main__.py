@@ -43,6 +43,9 @@ def main() -> int:
     window = build_main_window()
     projects = claude_projects_dir()
     worker = RefreshWorker(projects, archive_dir(), data / "usage.duckdb", projects.parent / "statusline-last.json")
+    # Queued to the window's UI thread, and connected before the first refresh can arrive.
+    worker.refreshed.connect(window.show_refresh)
+    worker.failed.connect(window.show_failure)
     thread = QThread()
     worker.moveToThread(thread)
     thread.started.connect(worker.start)

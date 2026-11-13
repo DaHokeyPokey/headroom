@@ -1,10 +1,10 @@
 # usageapp
 
-A personal Windows desktop app for tracking Claude usage. It is planned to show 5-hour and weekly limit usage and Claude Code token counts, in total and per project, and to keep a local archive of Claude Code sessions.
+A personal Windows desktop app for tracking Claude usage. It shows 5-hour and weekly limit usage and Claude Code token counts, in total and per project, and keeps a local archive of Claude Code sessions.
 
 ## Status
 
-Early development. The main window and a styled Home page are built, but every number on screen is a hard-coded sample. When the app starts, a background refresh archives sessions, stores token counts, and reads limits every minute, but its results are not connected to the window yet.
+Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. So far the app has been checked on made-up data only, not on real sessions.
 
 ## Requirements
 
@@ -21,7 +21,7 @@ uv run python -m usageapp
 
 ## Project layout
 
-- `src/usageapp/window.py`: main window, pages, and the sample numbers
+- `src/usageapp/window.py`: main window, the four pages, and how numbers, times, and empty states are shown
 - `src/usageapp/style.qss`: all colors, fonts, and rounded corners
 - `src/usageapp/paths.py`: where session files and app data live, and the link check
 - `src/usageapp/archive.py`: copies Claude Code session files into the local archive, never deleting from it
@@ -29,7 +29,7 @@ uv run python -m usageapp
 - `src/usageapp/store.py`: DuckDB tables and the queries behind the totals
 - `src/usageapp/limits.py`: reads the 5-hour and weekly limits from `statusline-last.json`
 - `src/usageapp/worker.py`: the background refresh, which runs the steps above every minute off the interface thread
-- `src/usageapp/__main__.py`: startup, the lock that stops a second copy, and the log
+- `src/usageapp/__main__.py`: startup, the lock that stops a second copy, the log, and the link from the refresh to the window
 - `tests/`: `unittest` tests that use only temporary folders and made-up data
 
 ## Tests
@@ -38,9 +38,11 @@ uv run python -m usageapp
 uv run python -m unittest discover -s tests
 ```
 
+To look at the pages without touching your real data, point `USERPROFILE` and `LOCALAPPDATA` at temporary folders that hold made-up `.claude` files, then run `.venv\Scripts\python.exe -m usageapp`. Use the venv's Python here, not `uv run`, because uv keeps its own cache under `LOCALAPPDATA`.
+
 ## Keyboard
 
-Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch tabs. A mouse click clears the focus outline.
+Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch tabs. On the Tokens and Projects pages, press Tab again to move into the table and use the Up and Down arrow keys to move through its rows. A mouse click clears the focus outline.
 
 ## Privacy
 

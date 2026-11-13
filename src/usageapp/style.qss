@@ -82,3 +82,57 @@ QProgressBar::chunk {
     background: #f0916b;
     border-radius: 4px;
 }
+
+/* The strip above the tabs: format problems and failed refreshes. */
+QLabel#banner {
+    background: #2b2019;
+    border: 1px solid #f0916b;
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin: 14px 20px 0 20px;
+}
+
+QTableWidget {
+    background: #1a1f2b;
+    border: 1px solid #2a3140;
+    border-radius: 12px;
+    gridline-color: #2a3140;
+    selection-background-color: #2a3140;
+    selection-color: #e8ecf3;
+    outline: none;
+}
+
+QTableWidget:focus {
+    border-color: #f0916b;
+}
+
+QTableWidget::item {
+    padding: 4px 10px;
+}
+
+QHeaderView::section {
+    background: #1a1f2b;
+    color: #9aa5b8;
+    border: none;
+    border-bottom: 1px solid #2a3140;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QScrollBar:vertical {
+    background: #1a1f2b;
+    width: 10px;
+    margin: 4px 2px;
+}
+
+QScrollBar::handle:vertical {
+    background: #2a3140;
+    border-radius: 3px;
+    min-height: 24px;
+}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical {
+    height: 0;
+}
