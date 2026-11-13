@@ -204,6 +204,18 @@ class MainWindowTest(unittest.TestCase):
         self.window.show_refresh(REFRESH._replace(by_project=[b]))  # gone: nothing is selected in its place
         self.assertEqual(projects.selectedItems(), [])
 
+    def test_the_selection_follows_the_project_not_its_text_and_keeps_every_row(self):
+        # PR #3 review 2: a project whose cwd was found lost its selection, and only the first selected row stayed.
+        a, b = ("D--a", None, 5, 0, 0, 0, 5), ("D--b", None, 1, 0, 0, 0, 1)
+        self.window.show_refresh(REFRESH._replace(by_project=[a, b]))
+        projects = self.tables()["Projects"]
+        projects.selectAll()
+
+        self.window.show_refresh(REFRESH._replace(by_project=[("D--a", "D:\\a", 5, 0, 0, 0, 5), b]))  # cwd found
+
+        rows = sorted(index.row() for index in projects.selectionModel().selectedRows())
+        self.assertEqual([projects.item(row, 0).text() for row in rows], ["D:\\a", "D--b"])
+
     def test_a_failed_refresh_still_moves_the_reset_text_on(self):
         # PR #3 review: after a failure the countdown froze until the next good refresh.
         resets = local(2026, 11, 13, 16, 55)

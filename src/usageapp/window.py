@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from itertools import zip_longest
 from pathlib import PureWindowsPath
 
-from PySide6.QtCore import Qt, Slot
+from PySide6.QtCore import QItemSelectionModel, Qt, Slot
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -211,23 +211,24 @@ def new_table(name: str, headers: tuple[str, ...]) -> QTableWidget:
     return table
 
 
-def fill_table(table: QTableWidget, rows: list[list[str]]) -> None:
-    """Replace the rows. The selected project or day stays selected wherever it moves, and is cleared if gone."""
-    selected = table.selectedItems()
-    keep = table.item(selected[0].row(), 0).text() if selected else None
+def fill_table(table: QTableWidget, rows: list[tuple[str, list[str]]]) -> None:
+    """Replace the rows, given as (key, cells). Selected rows stay selected by key (a project's archive folder or a
+    day) wherever they move and whatever their text becomes; keys that are gone drop out of the selection."""
+    selected = table.selectionModel().selectedRows()
+    keep = {table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole) for index in selected}
+    table.clearSelection()
     table.setRowCount(len(rows))
-    for row, cells in enumerate(rows):
+    for row, (key, cells) in enumerate(rows):
         for column, text in enumerate(cells):
             item = QTableWidgetItem(text)
             if column:  # numbers line up on the right
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            else:
+                item.setData(Qt.ItemDataRole.UserRole, key)
             table.setItem(row, column, item)
-    if keep is not None:
-        match = next((row for row, cells in enumerate(rows) if cells[0] == keep), None)
-        if match is None:
-            table.clearSelection()
-        else:
-            table.selectRow(match)
+        if key in keep:
+            flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+            table.selectionModel().select(table.model().index(row, 0), flags)
 
 
 def new_page() -> tuple[QWidget, QGridLayout]:
@@ -272,7 +273,7 @@ def tokens_page() -> tuple[QWidget, list[Show]]:
     def show(refresh: Refresh | None, now: datetime) -> None:
         days = list(reversed(refresh.by_day)) if refresh else []  # newest first
         table.setVisible(bool(days))  # the card above says when there is no data
-        fill_table(table, [[f"{day:%Y-%m-%d}", *(f"{n:,}" for n in sums)] for day, *sums in days])
+        fill_table(table, [(str(day), [str(day), *(f"{n:,}" for n in sums)]) for day, *sums in days])
 
     return page, [show_card, show]
 
@@ -288,7 +289,8 @@ def projects_page() -> tuple[QWidget, list[Show]]:
         projects = refresh.by_project if refresh else []
         set_text(empty, "" if projects else NO_TOKENS)
         table.setVisible(bool(projects))
-        fill_table(table, [[project_label(folder, cwd), *(f"{n:,}" for n in sums)] for folder, cwd, *sums in projects])
+        rows = [(folder, [project_label(folder, cwd), *(f"{n:,}" for n in sums)]) for folder, cwd, *sums in projects]
+        fill_table(table, rows)
 
     return page, [show]
 
