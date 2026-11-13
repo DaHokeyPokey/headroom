@@ -105,6 +105,13 @@ class RefreshWorker(QObject):
             self._open()
         archive_sessions(self._source, self._archive)
         files = [(path, _version(path)) for path in _archived_files(self._archive)]
+        # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
+        # lost it. A rebuild would drop its rows, and any refresh would show the archive as whole, so it fails (D-051).
+        scanned = {path for path, _ in files}
+        missing = sum(path not in scanned for path in self._seen)
+        if missing:
+            log.warning("Refresh stopped: %d archived file(s) read before are missing from the scan", missing)
+            raise OSError("archived files missing from the scan")
         changed = [(path, version) for path, version in files if self._seen.get(path, (None, None))[:2] != version]
         # An upsert adds or replaces rows but never removes one, so a file rewritten rather than appended to could
         # leave rows for responses it no longer holds. Files can share a response's rows, so all are rebuilt (D-049).
@@ -117,13 +124,6 @@ class RefreshWorker(QObject):
             log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
         rebuild = self._rebuild or rewritten
         if rebuild:
-            # The archive never deletes, so a file read before and missing now means the scan missed it. A rebuild
-            # would drop its rows, so the refresh fails instead.
-            scanned = {path for path, _ in files}
-            missing = sum(path not in scanned for path in self._seen)
-            if missing:
-                log.warning("Rebuild stopped: %d archived file(s) read before are missing from the scan", missing)
-                raise OSError("archived files missing from the scan")
             changed = files
         seen, problems = ({}, {}) if rebuild else (dict(self._seen), dict(self._problems))
         # One transaction for the clear and every file's rows and checkpoint, so a failure leaves the database and

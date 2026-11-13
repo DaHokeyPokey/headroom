@@ -256,6 +256,20 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(self.failures, ["OSError"])
         self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
 
+    def test_any_refresh_with_a_read_file_missing_from_the_scan_fails(self):
+        # PR #3 review 3: with no rebuild, the old totals were published with a new time, as if the archive were whole.
+        self.write_session(assistant("msg_1", "req_1"))
+        second = self.session.with_name("sess-2.jsonl")
+        second.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        only_one = [self.archive / PROJECT / "sess-1.jsonl"]
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=only_one):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(len(self.results), 1)  # the pages keep the last good refresh and its time
+
     def test_text_appended_to_a_counted_last_line_without_a_newline_rebuilds(self):
         # PR #3 review 2: the merged line no longer parses, so the row it held must not stay.
         with open(self.session, "a", encoding="utf-8") as f:
