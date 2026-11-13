@@ -128,10 +128,11 @@ class RefreshWorker(QObject):
 
 
 def _archived_files(archive: Path) -> Iterator[Path]:
-    """Every archived *.jsonl file, without following links, as the archive itself does (D-033)."""
-    if is_link(archive):
+    """Every archived *.jsonl file, without following links, as the archive itself does (D-033). A folder that
+    cannot be listed fails the refresh, so the pages never show a refresh that missed files."""
+    if is_link(archive) or not archive.is_dir():  # not created until the first copy
         return
-    for dirpath, dirnames, filenames in os.walk(archive):
+    for dirpath, dirnames, filenames in os.walk(archive, onerror=_raise):
         here = Path(dirpath)
         # os.walk follows junctions on Windows, so linked folders are pruned here.
         dirnames[:] = [d for d in dirnames if not is_link(here / d)]
@@ -139,3 +140,7 @@ def _archived_files(archive: Path) -> Iterator[Path]:
             path = here / name
             if name.endswith(".jsonl") and not is_link(path):
                 yield path
+
+
+def _raise(exc: OSError) -> None:
+    raise exc

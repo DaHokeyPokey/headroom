@@ -155,6 +155,25 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(len(self.results), 1)
         self.assertEqual(self.results[0].totals, (10, 20, 30, 40, 100))
 
+    def test_a_folder_that_cannot_be_listed_fails_the_refresh(self):
+        # PR #3 review: os.walk skips such a folder silently, which would report a refresh that missed files.
+        self.assertEqual(list(worker_module._archived_files(self.archive)), [])  # nothing archived yet is not an error
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        blocked = self.archive / PROJECT
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path) == blocked:
+                raise PermissionError(13, "made-up listing failure", str(path))
+            return real(path)
+
+        with mock.patch("os.scandir", side_effect=scandir):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["PermissionError"])
+        self.assertEqual(len(self.results), 1)  # the pages keep the last good refresh and its time
+
     def test_a_failed_refresh_is_logged_and_the_next_one_runs(self):
         self.write_session(assistant())
 
