@@ -40,6 +40,21 @@ def setup_logging(path: Path) -> None:
     logging.basicConfig(level=logging.INFO, handlers=[handler])
 
 
+def prepare_data_folder(data: Path) -> QLockFile | None:
+    """Create the app folder, take the single-instance lock, and open the log (D-044). None while another copy
+    holds the lock. Raises OSError when any step fails, after releasing a lock it took."""
+    data.mkdir(parents=True, exist_ok=True)
+    # Taken before any archive or database work, so a second copy never touches them (CSC-008).
+    lock = take_lock(data / "usageapp.lock")
+    if lock is not None:
+        try:
+            setup_logging(data / "usageapp.log")
+        except OSError:
+            lock.unlock()
+            raise
+    return lock
+
+
 def main() -> int:
     app = QApplication(sys.argv)
     # Startup file steps run before the event loop starts, like reading style.qss below (D-029).
@@ -48,17 +63,14 @@ def main() -> int:
     if problem:
         QMessageBox.warning(None, "usageapp", problem)
         return 1
-    data.mkdir(parents=True, exist_ok=True)
-    # Taken before any archive or database work, so a second copy never touches them (CSC-008).
     try:
-        lock = take_lock(data / "usageapp.lock")
+        lock = prepare_data_folder(data)
     except OSError:
         QMessageBox.warning(None, "usageapp", "usageapp did not start: it cannot write to its data folder.")
         return 1
     if lock is None:
         QMessageBox.information(None, "usageapp", "usageapp is already running.")
         return 1
-    setup_logging(data / "usageapp.log")
     # Owner-approved exception to the off-UI-thread rule: read once, before the event loop starts.
     app.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
     window = build_main_window()

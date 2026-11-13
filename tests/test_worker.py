@@ -15,7 +15,7 @@ from tests.test_archive import make_dir_link
 from tests.test_limits import GOOD, WRITTEN, status
 from tests.test_sessions import assistant
 from usageapp import worker as worker_module
-from usageapp.__main__ import data_folder_problem, take_lock
+from usageapp.__main__ import data_folder_problem, prepare_data_folder, take_lock
 from usageapp.worker import RefreshWorker
 
 # Signals between threads and QLockFile's owner check need an application object.
@@ -397,6 +397,21 @@ class DataFolderTest(unittest.TestCase):
         for folder in (self.root / "usageapp", self.root / "linked-parent" / "usageapp"):
             with self.subTest(folder=folder):
                 self.assertIn("is a link", data_folder_problem(folder))
+
+    def test_a_file_where_the_app_folder_should_be_is_a_startup_error(self):
+        # PR #3 review 2: creating the folder raised before any window, with no message.
+        (self.root / "usageapp").write_text("made-up file", encoding="utf-8")
+        with self.assertRaises(OSError):
+            prepare_data_folder(self.root / "usageapp")
+
+    def test_a_log_that_cannot_be_opened_is_a_startup_error_and_frees_the_lock(self):
+        data = self.root / "usageapp"
+        (data / "usageapp.log").mkdir(parents=True)  # a folder where the log file should be
+        with self.assertRaises(OSError):
+            prepare_data_folder(data)
+        lock = take_lock(data / "usageapp.lock")
+        self.assertIsNotNone(lock)
+        lock.unlock()
 
 
 class SingleInstanceLockTest(unittest.TestCase):
