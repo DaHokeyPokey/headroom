@@ -216,6 +216,20 @@ class MainWindowTest(unittest.TestCase):
         rows = sorted(index.row() for index in projects.selectionModel().selectedRows())
         self.assertEqual([projects.item(row, 0).text() for row in rows], ["D:\\a", "D--b"])
 
+    def test_the_current_cell_follows_its_project(self):
+        # PR #3 review 3: the current cell kept its row number, so the arrow keys moved on from another project.
+        a, b, c = (("D--" + name, None, 1, 0, 0, 0, 1) for name in "abc")
+        self.window.show_refresh(REFRESH._replace(by_project=[a, b, c]))
+        projects = self.tables()["Projects"]
+        projects.setCurrentCell(0, 2)
+
+        self.window.show_refresh(REFRESH._replace(by_project=[b, c, a]))
+        self.assertEqual((projects.currentRow(), projects.currentColumn()), (2, 2))
+        self.assertEqual([index.row() for index in projects.selectionModel().selectedRows()], [2])
+
+        self.window.show_refresh(REFRESH._replace(by_project=[b, c]))  # gone: no other project takes its place
+        self.assertEqual(projects.currentRow(), -1)
+
     def test_a_failed_refresh_still_moves_the_reset_text_on(self):
         # PR #3 review: after a failure the countdown froze until the next good refresh.
         resets = local(2026, 11, 13, 16, 55)

@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from itertools import zip_longest
 from pathlib import PureWindowsPath
 
-from PySide6.QtCore import QItemSelectionModel, Qt, Slot
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt, Slot
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -213,9 +213,13 @@ def new_table(name: str, headers: tuple[str, ...]) -> QTableWidget:
 
 def fill_table(table: QTableWidget, rows: list[tuple[str, list[str]]]) -> None:
     """Replace the rows, given as (key, cells). Selected rows stay selected by key (a project's archive folder or a
-    day) wherever they move and whatever their text becomes; keys that are gone drop out of the selection."""
+    day) wherever they move and whatever their text becomes; keys that are gone drop out of the selection. The
+    current cell, where the arrow keys move from, follows its key the same way."""
     selected = table.selectionModel().selectedRows()
     keep = {table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole) for index in selected}
+    current = table.currentIndex()
+    current_key = table.item(current.row(), 0).data(Qt.ItemDataRole.UserRole) if current.isValid() else None
+    new_current = QModelIndex()
     table.clearSelection()
     table.setRowCount(len(rows))
     for row, (key, cells) in enumerate(rows):
@@ -229,6 +233,9 @@ def fill_table(table: QTableWidget, rows: list[tuple[str, list[str]]]) -> None:
         if key in keep:
             flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
             table.selectionModel().select(table.model().index(row, 0), flags)
+        if key == current_key:
+            new_current = table.model().index(row, current.column())
+    table.selectionModel().setCurrentIndex(new_current, QItemSelectionModel.SelectionFlag.NoUpdate)
 
 
 def new_page() -> tuple[QWidget, QGridLayout]:
