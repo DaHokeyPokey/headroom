@@ -142,9 +142,10 @@ def read_files(con: duckdb.DuckDBPyConnection) -> dict[str, tuple[int, int, int,
 
 
 def save_read_file(
-    con: duckdb.DuckDBPyConnection, path: str, mtime_ns: int, size: int, problems: int, rules: int, digest: str
+    con: duckdb.DuckDBPyConnection, path: str, mtime_ns: int, size: int, problems: int, rules: int, digest: str | None
 ) -> None:
-    """Record an archived file as read. Call it only after its rows are stored."""
+    """Record an archived file as read, in the same transaction as its rows. No digest means its next change
+    cannot be checked as an append, so it rebuilds (D-049, D-050)."""
     values = [path, mtime_ns, size, problems, rules, digest]
     con.execute("INSERT OR REPLACE INTO archived_file VALUES (?, ?, ?, ?, ?, ?)", values)
 

@@ -37,6 +37,7 @@ class SessionFile(NamedTuple):
     rows: list[TokenRow]
     problems: int  # lines that failed the format check (D-022)
     cwd: str | None  # the project's own folder path, if any line recorded it (CSC-006)
+    open_row: bool = False  # a row came from a last line with no newline, which later text can merge into (D-050)
 
 
 def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
@@ -45,6 +46,7 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
     rows: dict[tuple[str, str], TokenRow] = {}
     problems = 0
     cwd = None
+    open_row = False
     with open(path, "rb") as f:
         for raw in f:
             # Only the last line can lack a newline. Cut off mid-write (even mid-character), it is skipped without
@@ -76,13 +78,14 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
             if row is None:
                 problems += 1
                 continue
+            open_row = open_row or not complete
             # A response's usage repeats, and early records can hold partial counts, so keep the most complete (D-017).
             key = (row.message_id, row.request_id)
             if key not in rows or _better(row, rows[key]):
                 rows[key] = row
     if problems:
         log.warning("%d line(s) in %s failed the format check", problems, path.name)
-    return SessionFile(list(rows.values()), problems, cwd)
+    return SessionFile(list(rows.values()), problems, cwd, open_row)
 
 
 def _token_row(entry: dict, project: str) -> TokenRow | None:

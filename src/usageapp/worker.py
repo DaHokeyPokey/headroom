@@ -137,7 +137,9 @@ class RefreshWorker(QObject):
                 store.add_token_rows(self._con, parsed.rows)
                 rel = path.relative_to(self._archive)
                 store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
-                digest = _digest(path, version[1])
+                # A row from a last line with no newline vanishes if text is appended without one, so such a file
+                # gets no digest and its next change rebuilds (D-050). Cut-off last lines give no row and are fine.
+                digest = None if parsed.open_row else _digest(path, version[1])
                 store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES, digest)
                 seen[path] = (*version, digest)
                 problems[path] = parsed.problems

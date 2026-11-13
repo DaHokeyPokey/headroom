@@ -74,6 +74,12 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.rows, [ROW, ROW._replace(message_id="msg_2", request_id="ref-2")])
         self.assertEqual(result.problems, 1)
 
+    def test_a_row_from_a_last_line_without_a_newline_is_reported(self):
+        # D-050: such a row can vanish if text is appended without a newline, so the worker must not trust an append.
+        self.assertTrue(self.read(json.dumps(assistant())).open_row)
+        self.assertFalse(self.read(assistant()).open_row)
+        self.assertFalse(self.read(assistant(), '{"type": "assistant", "cut off').open_row)  # skipped, no row
+
     def test_duplicate_lines_produce_one_row(self):
         result = self.read(assistant(), assistant(), assistant(), assistant(msg_id="msg_2", req_id="req_2"))
 

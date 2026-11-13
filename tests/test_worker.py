@@ -256,6 +256,19 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(self.failures, ["OSError"])
         self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
 
+    def test_text_appended_to_a_counted_last_line_without_a_newline_rebuilds(self):
+        # PR #3 review 2: the merged line no longer parses, so the row it held must not stay.
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_1", "req_1")))  # complete but with no newline: still counted (D-038)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].totals[-1], 100)
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_2", "req_2")))  # appended straight after it, with no newline between
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].totals, (0, 0, 0, 0, 0))  # what a clean read of this file gives
+
     def test_a_failed_setup_is_retried_in_full(self):
         # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
         self.write_session(assistant("msg_1", "req_1"))
