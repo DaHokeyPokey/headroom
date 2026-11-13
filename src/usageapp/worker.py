@@ -140,6 +140,12 @@ class RefreshWorker(QObject):
                 # A row from a last line with no newline vanishes if text is appended without one, so such a file
                 # gets no digest and its next change rebuilds (D-050). Cut-off last lines give no row and are fine.
                 digest = None if parsed.open_row else _digest(path, version[1])
+                # Its rows, digest, and append check each opened the file, so a change since the scan means they may
+                # describe different bytes. Nothing is saved, and the next refresh reads it again (D-051).
+                # shortcut: a rewrite keeping both size and modified time is not seen, as by every check here.
+                if _version(path) != version:
+                    log.warning("%s changed while it was read, so the refresh is tried again", rel.as_posix())
+                    raise OSError("an archived file changed while it was read")
                 store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES, digest)
                 seen[path] = (*version, digest)
                 problems[path] = parsed.problems

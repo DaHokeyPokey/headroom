@@ -287,6 +287,29 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(results[0].totals, (0, 0, 0, 0, 0))  # what a clean read of this file gives
 
+    def test_a_file_changed_while_it_is_read_is_not_checkpointed(self):
+        # PR #3 review 3: the rows came from the old bytes and the digest from the new, so the change passed as an append.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))
+        archived = self.archive / PROJECT / "sess-1.jsonl"
+        real = worker_module.read_token_rows
+
+        def changed_after_reading(archive, path):
+            parsed = real(archive, path)
+            self.session.unlink()  # gone from Claude Code, as after its cleanup, so only the archive holds it
+            archived.write_bytes(archived.read_bytes().replace(b"msg_2", b"msg_8"))  # same size
+            later = archived.stat().st_mtime_ns + 1_000_000_000
+            os.utime(archived, ns=(later, later))
+            return parsed
+
+        with mock.patch.object(worker_module, "read_token_rows", side_effect=changed_after_reading):
+            self.worker.run_cycle()
+        self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_1 and msg_8, as a clean read gives
+
     def test_a_failed_setup_is_retried_in_full(self):
         # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
         self.write_session(assistant("msg_1", "req_1"))
