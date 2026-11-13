@@ -1,5 +1,6 @@
 """The background refresh: archive, read, store, and limit steps on a timer, off the UI thread."""
 
+import hashlib
 import logging
 import os
 from collections.abc import Iterator
@@ -85,36 +86,47 @@ class RefreshWorker(QObject):
         con = store.connect(self._db_path)
         try:
             limits = LimitTracker(con, self._status_path)
-            # What earlier runs read under the same rules, so a restart reads only new or changed files (D-048).
-            saved = store.read_files(con, READ_RULES)
+            saved = store.read_files(con)
+            # Rules can change how a response is keyed, and an upsert never removes the old row, so files read
+            # under other rules mean the token rows are rebuilt from the archive (D-049).
+            if any(rules != READ_RULES for _, _, _, rules, _ in saved.values()):
+                log.warning("The read rules changed, so token rows are rebuilt from the archive")
+                store.clear_token_rows(con)
+                saved = {}
         except Exception:
             con.close()
             raise
         self._con, self._limits = con, limits
-        for rel, (mtime_ns, size, problems) in saved.items():
-            self._seen[self._archive / rel] = (mtime_ns, size)
+        # What earlier runs read, so a restart reads only new or changed files (D-048).
+        for rel, (mtime_ns, size, problems, _, digest) in saved.items():
+            self._seen[self._archive / rel] = (mtime_ns, size, digest)
             self._problems[self._archive / rel] = problems
 
     def _cycle(self) -> Refresh:
         if self._con is None:
             self._open()
         archive_sessions(self._source, self._archive)
-        read = 0
-        for path in _archived_files(self._archive):
-            st = path.stat()
-            version = (st.st_mtime_ns, st.st_size)
-            if self._seen.get(path) == version:
-                continue
+        files = [(path, _version(path)) for path in _archived_files(self._archive)]
+        changed = [(path, version) for path, version in files if self._seen.get(path, (None, None))[:2] != version]
+        # An upsert adds or replaces rows but never removes one, so a file rewritten rather than appended to could
+        # leave rows for responses it no longer holds. Files can share a response's rows, so all are rebuilt (D-049).
+        if any(path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed):
+            log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
+            store.clear_token_rows(self._con)
+            self._seen.clear()
+            self._problems.clear()
+            changed = files
+        for path, version in changed:
             parsed = read_token_rows(self._archive, path)
             store.add_token_rows(self._con, parsed.rows)
             rel = path.relative_to(self._archive)
             store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
+            digest = _digest(path, version[1])
             # Marked as read only once stored, so a failed refresh reads the file again.
-            store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES)
-            self._seen[path] = version
+            store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES, digest)
+            self._seen[path] = (*version, digest)
             self._problems[path] = parsed.problems
-            read += 1
-        log.info("Read %d archived session file(s)", read)
+        log.info("Read %d archived session file(s)", len(changed))
         limits = self._limits.refresh()
         return Refresh(
             refreshed_at=datetime.now(UTC),
@@ -125,6 +137,28 @@ class RefreshWorker(QObject):
             limit_file_state=self._limits.file_state,
             format_problems=sum(self._problems.values()),
         )
+
+
+def _version(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return st.st_mtime_ns, st.st_size
+
+
+def _appended(path: Path, version: tuple[int, int], seen: tuple[int, int, str | None]) -> bool:
+    """True when the file still starts with exactly the bytes read before: an append, not a rewrite. A file read
+    before digests were kept (D-048) cannot be checked, so its first change counts as a rewrite."""
+    _, old_size, digest = seen
+    return digest is not None and version[1] >= old_size and _digest(path, old_size) == digest
+
+
+def _digest(path: Path, size: int) -> str:
+    """SHA-256 of the file's first size bytes."""
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        while size > 0 and (chunk := f.read(min(size, 1 << 20))):
+            sha.update(chunk)
+            size -= len(chunk)
+    return sha.hexdigest()
 
 
 def _archived_files(archive: Path) -> Iterator[Path]:

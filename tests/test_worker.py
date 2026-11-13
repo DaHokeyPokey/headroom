@@ -136,6 +136,47 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(read.call_count, 1)
         self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
 
+    def test_a_rewritten_file_rebuilds_the_token_rows(self):
+        # PR #3 review, D-049: a rewrite, unlike an append, can drop responses, and an upsert would keep their rows.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.session.write_bytes(self.session.read_bytes().replace(b"msg_1", b"msg_9").replace(b"req_1", b"req_9"))
+        later = self.session.stat().st_mtime_ns + 1_000_000_000
+        os.utime(self.session, ns=(later, later))  # same size, so only the time shows the change
+        self.worker.run_cycle()
+
+        self.assertEqual(self.failures, [])
+        self.assertEqual(self.results[-1].totals, (10, 20, 30, 40, 100))
+
+    def test_an_appended_file_does_not_rebuild(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))
+
+        real = worker_module.store.clear_token_rows
+        with mock.patch.object(worker_module.store, "clear_token_rows", wraps=real) as clear:
+            self.worker.run_cycle()
+
+        self.assertEqual(clear.call_count, 0)
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))
+
+    def test_a_read_rules_change_rebuilds_the_token_rows(self):
+        # PR #3 review, D-049: new rules can key a response differently; the old row must not stay beside the new one.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.start()
+        again, results = self.restart()
+        real = worker_module.read_token_rows
+
+        def new_rules(archive, path):
+            parsed = real(archive, path)
+            return parsed._replace(rows=[row._replace(request_id="ref-1") for row in parsed.rows])
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            with mock.patch.object(worker_module, "read_token_rows", side_effect=new_rules):
+                again.start()
+
+        self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
+
     def test_a_failed_setup_is_retried_in_full(self):
         # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
         self.write_session(assistant("msg_1", "req_1"))

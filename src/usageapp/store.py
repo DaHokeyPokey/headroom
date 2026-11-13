@@ -45,8 +45,11 @@ CREATE TABLE IF NOT EXISTS archived_file (
     mtime_ns BIGINT NOT NULL,
     size BIGINT NOT NULL,
     problems BIGINT NOT NULL,  -- lines that failed the format check (D-022)
-    rules INTEGER NOT NULL  -- sessions.READ_RULES when it was read
+    rules INTEGER NOT NULL,  -- sessions.READ_RULES when it was read
+    digest VARCHAR  -- SHA-256 of the content read, to tell an append from a rewrite (D-049)
 );
+-- Tables made before D-049 lack the digest; their rows read back without one.
+ALTER TABLE archived_file ADD COLUMN IF NOT EXISTS digest VARCHAR;
 """
 
 # Headline total (D-032): every count, so per-project and per-day totals add up to it.
@@ -132,17 +135,31 @@ def save_project_cwd(con: duckdb.DuckDBPyConnection, project: str, cwd: str | No
         con.execute("INSERT OR REPLACE INTO project VALUES (?, ?)", [project, cwd])
 
 
-def read_files(con: duckdb.DuckDBPyConnection, rules: int) -> dict[str, tuple[int, int, int]]:
-    """Archived files already read under these rules: relative path -> (modified time ns, size, format problems)."""
-    rows = con.execute("SELECT path, mtime_ns, size, problems FROM archived_file WHERE rules = ?", [rules]).fetchall()
-    return {path: (mtime_ns, size, problems) for path, mtime_ns, size, problems in rows}
+def read_files(con: duckdb.DuckDBPyConnection) -> dict[str, tuple[int, int, int, int, str | None]]:
+    """Archived files already read: relative path -> (modified time ns, size, format problems, rules, digest)."""
+    rows = con.execute("SELECT path, mtime_ns, size, problems, rules, digest FROM archived_file").fetchall()
+    return {path: tuple(rest) for path, *rest in rows}
 
 
 def save_read_file(
-    con: duckdb.DuckDBPyConnection, path: str, mtime_ns: int, size: int, problems: int, rules: int
+    con: duckdb.DuckDBPyConnection, path: str, mtime_ns: int, size: int, problems: int, rules: int, digest: str
 ) -> None:
     """Record an archived file as read. Call it only after its rows are stored."""
-    con.execute("INSERT OR REPLACE INTO archived_file VALUES (?, ?, ?, ?, ?)", [path, mtime_ns, size, problems, rules])
+    values = [path, mtime_ns, size, problems, rules, digest]
+    con.execute("INSERT OR REPLACE INTO archived_file VALUES (?, ?, ?, ?, ?, ?)", values)
+
+
+def clear_token_rows(con: duckdb.DuckDBPyConnection) -> None:
+    """Forget every token row and read file, so the whole archive is read again (D-049). Project paths and limit
+    history stay: the archive cannot rebuild limit history."""
+    con.begin()
+    try:
+        con.execute("DELETE FROM token_usage")
+        con.execute("DELETE FROM archived_file")
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
 
 
 def add_limit_reading(
