@@ -212,6 +212,9 @@ def new_table(name: str, headers: tuple[str, ...]) -> QTableWidget:
 
 
 def fill_table(table: QTableWidget, rows: list[list[str]]) -> None:
+    """Replace the rows. The selected project or day stays selected wherever it moves, and is cleared if gone."""
+    selected = table.selectedItems()
+    keep = table.item(selected[0].row(), 0).text() if selected else None
     table.setRowCount(len(rows))
     for row, cells in enumerate(rows):
         for column, text in enumerate(cells):
@@ -219,6 +222,12 @@ def fill_table(table: QTableWidget, rows: list[list[str]]) -> None:
             if column:  # numbers line up on the right
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             table.setItem(row, column, item)
+    if keep is not None:
+        match = next((row for row, cells in enumerate(rows) if cells[0] == keep), None)
+        if match is None:
+            table.clearSelection()
+        else:
+            table.selectRow(match)
 
 
 def new_page() -> tuple[QWidget, QGridLayout]:

@@ -188,3 +188,16 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertEqual(card.minimumSizeHint().width(), usual)
         self.assertIn(name, {label.toolTip() for label in self.window.findChildren(QLabel)})
+
+    def test_a_refresh_keeps_the_selected_project_selected(self):
+        # PR #3 review: the selection followed the row number, so a reordering refresh moved it to another project.
+        a, b = ("D--a", None, 5, 0, 0, 0, 5), ("D--b", None, 1, 0, 0, 0, 1)
+        self.window.show_refresh(REFRESH._replace(by_project=[a, b]))
+        projects = self.tables()["Projects"]
+        projects.selectRow(0)
+
+        self.window.show_refresh(REFRESH._replace(by_project=[("D--b", None, 9, 0, 0, 0, 9), a]))
+        self.assertEqual({projects.item(item.row(), 0).text() for item in projects.selectedItems()}, {"D--a"})
+
+        self.window.show_refresh(REFRESH._replace(by_project=[b]))  # gone: nothing is selected in its place
+        self.assertEqual(projects.selectedItems(), [])
