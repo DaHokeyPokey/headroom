@@ -3,11 +3,13 @@
 import os
 import unittest
 from datetime import UTC, date, datetime, timedelta
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
 
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QTableWidget
 
+from usageapp import window as window_module
 from usageapp.limits import LimitReading
 from usageapp.window import (
     NO_LIMITS,
@@ -201,3 +203,27 @@ class MainWindowTest(unittest.TestCase):
 
         self.window.show_refresh(REFRESH._replace(by_project=[b]))  # gone: nothing is selected in its place
         self.assertEqual(projects.selectedItems(), [])
+
+    def test_a_failed_refresh_still_moves_the_reset_text_on(self):
+        # PR #3 review: after a failure the countdown froze until the next good refresh.
+        resets = local(2026, 11, 13, 16, 55)
+        limits = {"five_hour": reading(resets), "seven_day": None}
+
+        class Clock(datetime):
+            current = resets - timedelta(minutes=5)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        with mock.patch.object(window_module, "datetime", Clock):
+            self.window.show_refresh(REFRESH._replace(limits=limits))
+            self.assertIn("Resets in 0h 5m", self.texts())
+            Clock.current = resets + timedelta(minutes=1)
+            self.window.show_failure("OSError")
+
+        texts = self.texts()
+        self.assertIn("Reset at 16:55, no reading since", texts)
+        self.assertIn("62%", texts)  # the reading and its stamp stay
+        self.assertIn("Last Updated: 11:58 (2026-11-13)", texts)
+        self.assertIn(banner_text(2, True), texts)

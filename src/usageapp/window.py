@@ -300,7 +300,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._banner = banner
         self._shows = shows
-        self._format_problems = 0
+        self._last: Refresh | None = None  # the last good refresh, drawn again when one fails
 
     # Pages, cards, and labels ignore clicks, so a click on any of them lands here.
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -308,16 +308,21 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def show_refresh(self, refresh: Refresh) -> None:
-        now = datetime.now(UTC)
-        for show in self._shows:
-            show(refresh, now)
-        self._format_problems = refresh.format_problems
+        self._last = refresh
+        self._draw(refresh)
         set_text(self._banner, banner_text(refresh.format_problems, False))
 
     @Slot(str)
     def show_failure(self, error_type: str) -> None:
-        # The error type is already in the log; the screen gets a safe message only. The last data stays.
-        set_text(self._banner, banner_text(self._format_problems, True))
+        # The error type is already in the log; the screen gets a safe message only. The last good data is drawn
+        # again, so its numbers and stamps stay while time-based text such as a reset countdown moves on.
+        self._draw(self._last)
+        set_text(self._banner, banner_text(self._last.format_problems if self._last else 0, True))
+
+    def _draw(self, refresh: Refresh | None) -> None:
+        now = datetime.now(UTC)
+        for show in self._shows:
+            show(refresh, now)
 
 
 def build_main_window() -> MainWindow:
