@@ -219,6 +219,43 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(self.failures, ["OSError"])
         self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_1 and msg_3, not msg_2
 
+    def test_an_entry_that_cannot_be_inspected_fails_the_refresh(self):
+        # PR #3 review 2: "cannot tell" counted as a link, so a rebuild silently dropped that project's rows.
+        self.write_session(assistant("msg_1", "req_1"))
+        other = self.source / "D--other" / "sess-2.jsonl"
+        other.parent.mkdir()
+        other.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        self.rewrite_session(b"msg_1", b"msg_9")  # a rewrite in one project triggers a rebuild
+        blocked = self.archive / "D--other"
+        real = Path.lstat
+
+        def lstat(path):
+            if path == blocked:
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat):
+            self.worker.run_cycle()
+
+        self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)  # D--other's rows kept
+        self.assertEqual(self.failures, ["PermissionError"])
+
+    def test_a_rebuild_with_a_read_file_missing_from_the_scan_fails(self):
+        # PR #3 review 2: the archive never deletes, so a file read before and now missing means the scan is wrong.
+        self.write_session(assistant("msg_1", "req_1"))
+        second = self.session.with_name("sess-2.jsonl")
+        second.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        self.rewrite_session(b"msg_1", b"msg_9")
+        only_one = [self.archive / PROJECT / "sess-1.jsonl"]
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=only_one):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
+
     def test_a_failed_setup_is_retried_in_full(self):
         # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
         self.write_session(assistant("msg_1", "req_1"))

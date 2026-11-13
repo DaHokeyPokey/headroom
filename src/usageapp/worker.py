@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from usageapp import store
 from usageapp.archive import archive_sessions
 from usageapp.limits import LimitReading, LimitTracker
-from usageapp.paths import is_link
+from usageapp.paths import is_link_entry
 from usageapp.sessions import READ_RULES, read_token_rows
 
 log = logging.getLogger(__name__)
@@ -117,6 +117,13 @@ class RefreshWorker(QObject):
             log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
         rebuild = self._rebuild or rewritten
         if rebuild:
+            # The archive never deletes, so a file read before and missing now means the scan missed it. A rebuild
+            # would drop its rows, so the refresh fails instead.
+            scanned = {path for path, _ in files}
+            missing = sum(path not in scanned for path in self._seen)
+            if missing:
+                log.warning("Rebuild stopped: %d archived file(s) read before are missing from the scan", missing)
+                raise OSError("archived files missing from the scan")
             changed = files
         seen, problems = ({}, {}) if rebuild else (dict(self._seen), dict(self._problems))
         # One transaction for the clear and every file's rows and checkpoint, so a failure leaves the database and
@@ -175,19 +182,29 @@ def _digest(path: Path, size: int) -> str:
 
 
 def _archived_files(archive: Path) -> Iterator[Path]:
-    """Every archived *.jsonl file, without following links, as the archive itself does (D-033). A folder that
-    cannot be listed fails the refresh, so the pages never show a refresh that missed files."""
+    """Every archived *.jsonl file, without following links, as the archive itself does (D-033). Only confirmed
+    links are skipped: a folder or entry that cannot be listed or inspected fails the refresh, so neither a refresh
+    nor a rebuild quietly misses files (D-050)."""
     # The copier's root rule: never through a linked archive or app folder.
-    if is_link(archive) or is_link(archive.parent) or not archive.is_dir():  # not created until the first copy
+    try:
+        if _confirmed_link(archive.parent) or _confirmed_link(archive):
+            return
+    except FileNotFoundError:  # not created until the first copy
         return
     for dirpath, dirnames, filenames in os.walk(archive, onerror=_raise):
         here = Path(dirpath)
         # os.walk follows junctions on Windows, so linked folders are pruned here.
-        dirnames[:] = [d for d in dirnames if not is_link(here / d)]
+        dirnames[:] = [d for d in dirnames if not _confirmed_link(here / d)]
         for name in filenames:
             path = here / name
-            if name.endswith(".jsonl") and not is_link(path):
+            if name.endswith(".jsonl") and not _confirmed_link(path):
                 yield path
+
+
+def _confirmed_link(path: Path) -> bool:
+    """A symlink, junction, or other reparse point. Unlike paths.is_link, an entry that cannot be inspected raises
+    instead of counting as a link."""
+    return is_link_entry(path.lstat())
 
 
 def _raise(exc: OSError) -> None:
