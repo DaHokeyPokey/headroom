@@ -1,18 +1,60 @@
+import logging
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QLockFile, QMetaObject, Qt, QThread
+from PySide6.QtWidgets import QApplication, QMessageBox
 
+from usageapp.paths import app_data_dir, archive_dir, claude_projects_dir
 from usageapp.window import build_main_window
+from usageapp.worker import RefreshWorker
+
+
+def take_lock(path: Path) -> QLockFile | None:
+    """The single-instance lock (D-023), or None while another running copy holds it."""
+    lock = QLockFile(str(path))
+    # Never stale by age, however long the app stays open; a crashed copy's lock is still taken over by its
+    # process ID. shortcut: if a crashed copy's ID is reused by another python.exe, delete usageapp.lock by hand.
+    lock.setStaleLockTime(0)
+    return lock if lock.tryLock(0) else None
+
+
+def setup_logging(path: Path) -> None:
+    """A small rotating log in the app folder. Modules log counts and file names only, never session text."""
+    handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
 
 
 def main() -> int:
     app = QApplication(sys.argv)
+    # Startup file steps run before the event loop starts, like reading style.qss below (D-029).
+    data = app_data_dir()
+    data.mkdir(parents=True, exist_ok=True)
+    # Taken before any archive or database work, so a second copy never touches them (CSC-008).
+    lock = take_lock(data / "usageapp.lock")
+    if lock is None:
+        QMessageBox.information(None, "usageapp", "usageapp is already running.")
+        return 1
+    setup_logging(data / "usageapp.log")
     # Owner-approved exception to the off-UI-thread rule: read once, before the event loop starts.
     app.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
     window = build_main_window()
+    projects = claude_projects_dir()
+    worker = RefreshWorker(projects, archive_dir(), data / "usage.duckdb", projects.parent / "statusline-last.json")
+    thread = QThread()
+    worker.moveToThread(thread)
+    thread.started.connect(worker.start)
+    thread.start()
     window.show()
-    return app.exec()
+    code = app.exec()
+    # Close the database on the worker's thread, after any refresh in progress, then end the thread.
+    QMetaObject.invokeMethod(worker, "stop", Qt.ConnectionType.BlockingQueuedConnection)
+    thread.quit()
+    thread.wait()
+    lock.unlock()
+    return code
 
 
 if __name__ == "__main__":

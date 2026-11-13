@@ -1,0 +1,182 @@
+"""Background refresh tests. Temporary folders and made-up files only, never real sessions."""
+
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Slot
+
+from tests.test_limits import GOOD, WRITTEN, status
+from tests.test_sessions import assistant
+from usageapp import worker as worker_module
+from usageapp.__main__ import take_lock
+from usageapp.worker import RefreshWorker
+
+# Signals between threads and QLockFile's owner check need an application object.
+APP = QCoreApplication.instance() or QCoreApplication([])
+
+PROJECT = "D--made-up"  # the folder name Claude Code gives D:\made\up, the cwd in the made-up lines
+SECRET = "SECRET-CONTENT"  # conversation text; it must never reach a log or a signal
+
+
+class Catcher(QObject):
+    """Lives on the main thread, so a signal from the worker thread is delivered here through the event loop."""
+
+    def __init__(self, loop: QEventLoop):
+        super().__init__()
+        self.loop = loop
+        self.results = []
+        self.thread_id = None
+
+    @Slot(object)
+    def got(self, result):
+        self.thread_id = threading.get_ident()
+        self.results.append(result)
+        self.loop.quit()
+
+
+class RefreshWorkerTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.source = root / ".claude" / "projects"
+        self.session = self.source / PROJECT / "sess-1.jsonl"
+        self.session.parent.mkdir(parents=True)
+        self.status_path = root / ".claude" / "statusline-last.json"
+        self.archive = root / "app" / "archive"
+        self.worker = RefreshWorker(self.source, self.archive, root / "app" / "usage.duckdb", self.status_path)
+        self.addCleanup(self.worker.stop)  # closes the database before the folder is removed
+        self.results, self.failures = [], []
+        self.worker.refreshed.connect(lambda result: self.results.append(result))
+        self.worker.failed.connect(lambda error: self.failures.append(error))
+
+    def write_session(self, *lines):
+        with open(self.session, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
+
+    def write_status(self):
+        self.status_path.write_text(json.dumps(status()), encoding="utf-8")
+        os.utime(self.status_path, (WRITTEN.timestamp(), WRITTEN.timestamp()))
+
+    def test_one_refresh_archives_reads_stores_and_reads_limits(self):
+        self.write_session(assistant("msg_1", "req_1"), assistant("msg_2", "req_2"))
+        self.write_status()
+
+        self.worker.start()
+
+        self.assertEqual(self.failures, [])
+        [result] = self.results
+        self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())
+        self.assertEqual(result.totals, (20, 40, 60, 80, 200))
+        self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
+        self.assertEqual(result.limits, GOOD)
+        self.assertEqual(result.limit_file_state, "found")
+        self.assertEqual(result.format_problems, 0)
+
+    def test_only_changed_files_are_read_again(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.start()
+
+        with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+            self.worker.run_cycle()
+            self.assertEqual(read.call_count, 0)
+
+            self.write_session(assistant("msg_2", "req_2"), '{"not closed"')
+            self.worker.run_cycle()
+            self.assertEqual(read.call_count, 1)
+
+            self.worker.run_cycle()
+            self.assertEqual(read.call_count, 1)
+
+        self.assertEqual(self.failures, [])
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))
+        self.assertEqual(self.results[-1].format_problems, 1)  # counted once, not once per refresh
+
+    def test_a_failed_refresh_is_logged_and_the_next_one_runs(self):
+        self.write_session(assistant())
+
+        with mock.patch.object(worker_module.store, "add_token_rows", side_effect=RuntimeError(SECRET)):
+            with self.assertLogs("usageapp", level="ERROR") as logs:
+                self.worker.start()
+
+        self.assertEqual(self.failures, ["RuntimeError"])
+        self.assertEqual(self.results, [])
+        self.assertNotIn(SECRET, "\n".join(logs.output))
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[0].totals, (10, 20, 30, 40, 100))  # the file was not marked as read
+
+    def test_work_runs_off_the_main_thread_and_arrives_by_signal(self):
+        self.write_session(assistant())
+        thread = QThread()
+        self.worker.moveToThread(thread)
+        thread.started.connect(self.worker.start)
+        loop = QEventLoop()
+        catcher = Catcher(loop)
+        self.worker.refreshed.connect(catcher.got)
+        guard = QTimer()  # a broken test fails instead of hanging
+        guard.setSingleShot(True)
+        guard.timeout.connect(loop.quit)
+        work_threads = []
+        real_archive = worker_module.archive_sessions
+
+        def archive(*args):
+            work_threads.append(threading.get_ident())
+            return real_archive(*args)
+
+        with mock.patch.object(worker_module, "archive_sessions", side_effect=archive):
+            guard.start(10_000)
+            thread.start()
+            loop.exec()
+            guard.stop()
+            QMetaObject.invokeMethod(self.worker, "stop", Qt.ConnectionType.BlockingQueuedConnection)
+            thread.quit()
+            thread.wait()
+
+        main = threading.get_ident()
+        self.assertEqual(len(catcher.results), 1)
+        self.assertEqual(catcher.results[0].totals, (10, 20, 30, 40, 100))
+        self.assertEqual(len(work_threads), 1)
+        self.assertNotEqual(work_threads[0], main)
+        self.assertEqual(catcher.thread_id, main)
+
+    def test_logs_and_results_hold_counts_and_file_names_only(self):
+        self.write_session(assistant(), '{"broken": "' + SECRET)
+
+        with self.assertLogs("usageapp", level="DEBUG") as logs:
+            self.worker.start()
+
+        text = "\n".join(logs.output)
+        self.assertIn("sess-1.jsonl", text)  # the format problem names its file
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn(SECRET, repr(self.results))
+
+
+class SingleInstanceLockTest(unittest.TestCase):
+    def test_a_second_copy_cannot_take_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usageapp.lock"
+            first = take_lock(path)
+            self.assertIsNotNone(first)
+            # However long the first copy has been open, its lock is not stale.
+            hour_ago = time.time() - 3600
+            os.utime(path, (hour_ago, hour_ago))
+
+            self.assertIsNone(take_lock(path))
+
+            first.unlock()
+            again = take_lock(path)
+            self.assertIsNotNone(again)
+            again.unlock()
+
+
+if __name__ == "__main__":
+    unittest.main()

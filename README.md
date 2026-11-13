@@ -4,7 +4,7 @@ A personal Windows desktop app for tracking Claude usage. It is planned to show 
 
 ## Status
 
-Early development. The main window and a styled Home page are built, but every number on screen is a hard-coded sample. The modules that archive sessions, read token counts, store them, and read limits are built and tested, but they are not connected to the window yet, so the app does not read any real usage data.
+Early development. The main window and a styled Home page are built, but every number on screen is a hard-coded sample. When the app starts, a background refresh archives sessions, stores token counts, and reads limits every minute, but its results are not connected to the window yet.
 
 ## Requirements
 
@@ -28,6 +28,8 @@ uv run python -m usageapp
 - `src/usageapp/sessions.py`: turns archived session files into token rows
 - `src/usageapp/store.py`: DuckDB tables and the queries behind the totals
 - `src/usageapp/limits.py`: reads the 5-hour and weekly limits from `statusline-last.json`
+- `src/usageapp/worker.py`: the background refresh, which runs the steps above every minute off the interface thread
+- `src/usageapp/__main__.py`: startup, the lock that stops a second copy, and the log
 - `tests/`: `unittest` tests that use only temporary folders and made-up data
 
 ## Tests
@@ -42,4 +44,4 @@ Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch
 
 ## Privacy
 
-Once real data is connected, the app will read only `statusline-last.json` and the `projects/` folder under `~/.claude`. It will never open the Claude login credentials, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\usageapp\`.
+The app reads only `statusline-last.json` and the `projects/` folder under `~/.claude`. It never opens the Claude login credentials, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\usageapp\`: the session archive, the DuckDB file, the lock file, and a log that holds counts and file names only. The archive can contain secrets from past sessions, so keep that folder out of any Git repo or cloud-synced folder.
