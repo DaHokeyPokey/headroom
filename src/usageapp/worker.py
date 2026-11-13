@@ -79,15 +79,25 @@ class RefreshWorker(QObject):
             return
         self.refreshed.emit(result)
 
+    def _open(self) -> None:
+        """Open the database, limit tracker, and saved file state on the worker's thread. Nothing is kept unless
+        all of it succeeds, so a failure is retried in full on the next tick."""
+        con = store.connect(self._db_path)
+        try:
+            limits = LimitTracker(con, self._status_path)
+            # What earlier runs read under the same rules, so a restart reads only new or changed files (D-048).
+            saved = store.read_files(con, READ_RULES)
+        except Exception:
+            con.close()
+            raise
+        self._con, self._limits = con, limits
+        for rel, (mtime_ns, size, problems) in saved.items():
+            self._seen[self._archive / rel] = (mtime_ns, size)
+            self._problems[self._archive / rel] = problems
+
     def _cycle(self) -> Refresh:
         if self._con is None:
-            # Opened here, on the worker's thread; a failure is retried on the next tick.
-            self._con = store.connect(self._db_path)
-            self._limits = LimitTracker(self._con, self._status_path)
-            # What earlier runs read under the same rules, so a restart reads only new or changed files (D-048).
-            for rel, (mtime_ns, size, problems) in store.read_files(self._con, READ_RULES).items():
-                self._seen[self._archive / rel] = (mtime_ns, size)
-                self._problems[self._archive / rel] = problems
+            self._open()
         archive_sessions(self._source, self._archive)
         read = 0
         for path in _archived_files(self._archive):

@@ -135,6 +135,26 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(read.call_count, 1)
         self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
 
+    def test_a_failed_setup_is_retried_in_full(self):
+        # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
+        self.write_session(assistant("msg_1", "req_1"))
+        real = worker_module.LimitTracker
+        calls = []
+
+        def fails_once(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise OSError("made-up setup failure")
+            return real(*args)
+
+        with mock.patch.object(worker_module, "LimitTracker", side_effect=fails_once):
+            self.worker.run_cycle()
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(len(self.results), 1)
+        self.assertEqual(self.results[0].totals, (10, 20, 30, 40, 100))
+
     def test_a_failed_refresh_is_logged_and_the_next_one_runs(self):
         self.write_session(assistant())
 
