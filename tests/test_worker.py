@@ -324,6 +324,12 @@ class SingleInstanceLockTest(unittest.TestCase):
             self.assertIsNotNone(again)
             again.unlock()
 
+    def test_a_lock_that_cannot_be_created_is_not_reported_as_another_copy(self):
+        # PR #3 review: "already running" is only for a lock another copy holds; other failures are errors.
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(OSError):
+                take_lock(Path(tmp) / "missing folder" / "usageapp.lock")
+
 
 if __name__ == "__main__":
     unittest.main()

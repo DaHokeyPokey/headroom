@@ -20,12 +20,17 @@ def data_folder_problem(data: Path) -> str | None:
 
 
 def take_lock(path: Path) -> QLockFile | None:
-    """The single-instance lock (D-023), or None while another running copy holds it."""
+    """The single-instance lock (D-023), or None while another running copy holds it. Raises OSError when the
+    lock cannot be created at all, so that is never reported as another copy."""
     lock = QLockFile(str(path))
     # Never stale by age, however long the app stays open; a crashed copy's lock is still taken over by its
     # process ID. shortcut: if a crashed copy's ID is reused by another python.exe, delete usageapp.lock by hand.
     lock.setStaleLockTime(0)
-    return lock if lock.tryLock(0) else None
+    if lock.tryLock(0):
+        return lock
+    if lock.error() == QLockFile.LockError.LockFailedError:
+        return None
+    raise OSError(f"could not create {path.name}: {lock.error().name}")
 
 
 def setup_logging(path: Path) -> None:
@@ -45,7 +50,11 @@ def main() -> int:
         return 1
     data.mkdir(parents=True, exist_ok=True)
     # Taken before any archive or database work, so a second copy never touches them (CSC-008).
-    lock = take_lock(data / "usageapp.lock")
+    try:
+        lock = take_lock(data / "usageapp.lock")
+    except OSError:
+        QMessageBox.warning(None, "usageapp", "usageapp did not start: it cannot write to its data folder.")
+        return 1
     if lock is None:
         QMessageBox.information(None, "usageapp", "usageapp is already running.")
         return 1
