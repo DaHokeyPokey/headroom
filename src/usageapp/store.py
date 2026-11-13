@@ -151,15 +151,10 @@ def save_read_file(
 
 def clear_token_rows(con: duckdb.DuckDBPyConnection) -> None:
     """Forget every token row and read file, so the whole archive is read again (D-049). Project paths and limit
-    history stay: the archive cannot rebuild limit history."""
-    con.begin()
-    try:
-        con.execute("DELETE FROM token_usage")
-        con.execute("DELETE FROM archived_file")
-        con.commit()
-    except Exception:
-        con.rollback()
-        raise
+    history stay: the archive cannot rebuild limit history. The worker calls it inside the refresh's transaction,
+    so the clear and the new rows commit together (D-050)."""
+    con.execute("DELETE FROM token_usage")
+    con.execute("DELETE FROM archived_file")
 
 
 def add_limit_reading(

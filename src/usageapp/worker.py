@@ -50,8 +50,9 @@ class RefreshWorker(QObject):
         self._timer: QTimer | None = None
         self._con = None
         self._limits: LimitTracker | None = None
-        self._seen: dict[Path, tuple[int, int]] = {}  # archived file -> (modified time ns, size) when last read
+        self._seen: dict[Path, tuple[int, int, str | None]] = {}  # archived file -> (modified ns, size, digest)
         self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
+        self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
 
     @Slot()
     def start(self) -> None:
@@ -87,16 +88,13 @@ class RefreshWorker(QObject):
         try:
             limits = LimitTracker(con, self._status_path)
             saved = store.read_files(con)
-            # Rules can change how a response is keyed, and an upsert never removes the old row, so files read
-            # under other rules mean the token rows are rebuilt from the archive (D-049).
-            if any(rules != READ_RULES for _, _, _, rules, _ in saved.values()):
-                log.warning("The read rules changed, so token rows are rebuilt from the archive")
-                store.clear_token_rows(con)
-                saved = {}
         except Exception:
             con.close()
             raise
         self._con, self._limits = con, limits
+        # Rules can change how a response is keyed, and an upsert never removes the old row, so files read under
+        # other rules mean the token rows are rebuilt from the archive (D-049), by the first refresh that commits.
+        self._rebuild = any(rules != READ_RULES for _, _, _, rules, _ in saved.values())
         # What earlier runs read, so a restart reads only new or changed files (D-048).
         for rel, (mtime_ns, size, problems, _, digest) in saved.items():
             self._seen[self._archive / rel] = (mtime_ns, size, digest)
@@ -110,22 +108,37 @@ class RefreshWorker(QObject):
         changed = [(path, version) for path, version in files if self._seen.get(path, (None, None))[:2] != version]
         # An upsert adds or replaces rows but never removes one, so a file rewritten rather than appended to could
         # leave rows for responses it no longer holds. Files can share a response's rows, so all are rebuilt (D-049).
-        if any(path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed):
+        rewritten = any(
+            path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed
+        )
+        if self._rebuild:
+            log.warning("The read rules changed, so token rows are rebuilt from the archive")
+        elif rewritten:
             log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
-            store.clear_token_rows(self._con)
-            self._seen.clear()
-            self._problems.clear()
+        rebuild = self._rebuild or rewritten
+        if rebuild:
             changed = files
-        for path, version in changed:
-            parsed = read_token_rows(self._archive, path)
-            store.add_token_rows(self._con, parsed.rows)
-            rel = path.relative_to(self._archive)
-            store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
-            digest = _digest(path, version[1])
-            # Marked as read only once stored, so a failed refresh reads the file again.
-            store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES, digest)
-            self._seen[path] = (*version, digest)
-            self._problems[path] = parsed.problems
+        seen, problems = ({}, {}) if rebuild else (dict(self._seen), dict(self._problems))
+        # One transaction for the clear and every file's rows and checkpoint, so a failure leaves the database and
+        # this cache as they were, and the next refresh starts from the same point (D-050).
+        self._con.begin()
+        try:
+            if rebuild:
+                store.clear_token_rows(self._con)
+            for path, version in changed:
+                parsed = read_token_rows(self._archive, path)
+                store.add_token_rows(self._con, parsed.rows)
+                rel = path.relative_to(self._archive)
+                store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
+                digest = _digest(path, version[1])
+                store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES, digest)
+                seen[path] = (*version, digest)
+                problems[path] = parsed.problems
+            self._con.commit()
+        except Exception:
+            self._con.rollback()
+            raise
+        self._seen, self._problems, self._rebuild = seen, problems, False
         log.info("Read %d archived session file(s)", len(changed))
         limits = self._limits.refresh()
         return Refresh(

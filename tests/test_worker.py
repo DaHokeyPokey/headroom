@@ -177,6 +177,48 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
 
+    def rewrite_session(self, old: bytes, new: bytes):
+        """Change the session file in place, keeping its size, as a rewrite would."""
+        self.session.write_bytes(self.session.read_bytes().replace(old, new))
+        later = self.session.stat().st_mtime_ns + 1_000_000_000
+        os.utime(self.session, ns=(later, later))
+
+    def test_a_rebuild_that_fails_partway_leaves_the_database_as_it_was(self):
+        # PR #3 review 2: the clear was committed before the files were read again.
+        self.write_session(assistant("msg_1", "req_1"))
+        other = self.session.with_name("sess-2.jsonl")
+        other.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        self.rewrite_session(b"msg_1", b"msg_9")  # a rewrite, so the next refresh rebuilds
+        real = worker_module.read_token_rows
+
+        def second_file_fails(archive, path):
+            if path.name == "sess-2.jsonl":
+                raise OSError("made-up read failure")
+            return real(archive, path)
+
+        with mock.patch.object(worker_module, "read_token_rows", side_effect=second_file_fails):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
+        self.assertEqual(len(worker_module.store.read_files(self.worker._con)), 2)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_9 and msg_2, not msg_1
+
+    def test_rows_and_their_checkpoint_are_stored_together(self):
+        # PR #3 review 2: rows stored without their checkpoint stayed after the appended text changed.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))
+        with mock.patch.object(worker_module.store, "save_read_file", side_effect=OSError("made-up write failure")):
+            self.worker.run_cycle()
+        self.rewrite_session(b"msg_2", b"msg_3")  # the appended record changes before the retry
+        self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_1 and msg_3, not msg_2
+
     def test_a_failed_setup_is_retried_in_full(self):
         # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
         self.write_session(assistant("msg_1", "req_1"))
