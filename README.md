@@ -4,7 +4,7 @@ A personal Windows desktop app for tracking Claude usage. It shows 5-hour and we
 
 ## Status
 
-Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. So far the app has been checked on made-up data only, not on real sessions.
+Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its token totals match a separate count.
 
 ## Requirements
 
@@ -26,7 +26,7 @@ uv run python -m usageapp
 - `src/usageapp/paths.py`: where session files and app data live, and the link check
 - `src/usageapp/archive.py`: copies Claude Code session files into the local archive, never deleting from it
 - `src/usageapp/sessions.py`: turns archived session files into token rows
-- `src/usageapp/store.py`: DuckDB tables and the queries behind the totals
+- `src/usageapp/store.py`: DuckDB tables, the queries behind the totals, and which archived files have been read, so a restart reads only new or changed ones
 - `src/usageapp/limits.py`: reads the 5-hour and weekly limits from `statusline-last.json`
 - `src/usageapp/worker.py`: the background refresh, which runs the steps above every minute off the interface thread
 - `src/usageapp/__main__.py`: startup, the lock that stops a second copy, the log, and the link from the refresh to the window

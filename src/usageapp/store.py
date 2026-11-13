@@ -39,6 +39,14 @@ CREATE TABLE IF NOT EXISTS project (
     project VARCHAR PRIMARY KEY,
     cwd VARCHAR NOT NULL
 );
+-- Archived files already read, so a restart reads only new or changed ones (D-048).
+CREATE TABLE IF NOT EXISTS archived_file (
+    path VARCHAR PRIMARY KEY,  -- relative to the archive folder
+    mtime_ns BIGINT NOT NULL,
+    size BIGINT NOT NULL,
+    problems BIGINT NOT NULL,  -- lines that failed the format check (D-022)
+    rules INTEGER NOT NULL  -- sessions.READ_RULES when it was read
+);
 """
 
 # Headline total (D-032): every count, so per-project and per-day totals add up to it.
@@ -122,6 +130,19 @@ def save_project_cwd(con: duckdb.DuckDBPyConnection, project: str, cwd: str | No
     """Keep the project's real path, but only when it is the folder Claude Code named the project after (CSC-006)."""
     if cwd and project_folder_name(cwd) == project:
         con.execute("INSERT OR REPLACE INTO project VALUES (?, ?)", [project, cwd])
+
+
+def read_files(con: duckdb.DuckDBPyConnection, rules: int) -> dict[str, tuple[int, int, int]]:
+    """Archived files already read under these rules: relative path -> (modified time ns, size, format problems)."""
+    rows = con.execute("SELECT path, mtime_ns, size, problems FROM archived_file WHERE rules = ?", [rules]).fetchall()
+    return {path: (mtime_ns, size, problems) for path, mtime_ns, size, problems in rows}
+
+
+def save_read_file(
+    con: duckdb.DuckDBPyConnection, path: str, mtime_ns: int, size: int, problems: int, rules: int
+) -> None:
+    """Record an archived file as read. Call it only after its rows are stored."""
+    con.execute("INSERT OR REPLACE INTO archived_file VALUES (?, ?, ?, ?, ?)", [path, mtime_ns, size, problems, rules])
 
 
 def add_limit_reading(

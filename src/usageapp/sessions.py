@@ -13,6 +13,9 @@ MAX_COUNT = 2**63 - 1  # largest value DuckDB's BIGINT holds
 
 # In TokenRow order: input, output, cache write, cache read.
 USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+# Bump whenever read_token_rows would read an existing file differently: files read under other rules are then
+# read again on the next start (D-048). 2: requestRef stands in for a missing requestId (D-047).
+READ_RULES = 2
 
 
 class TokenRow(NamedTuple):

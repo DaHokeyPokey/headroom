@@ -13,7 +13,7 @@ from usageapp import store
 from usageapp.archive import archive_sessions
 from usageapp.limits import LimitReading, LimitTracker
 from usageapp.paths import is_link
-from usageapp.sessions import read_token_rows
+from usageapp.sessions import READ_RULES, read_token_rows
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +84,10 @@ class RefreshWorker(QObject):
             # Opened here, on the worker's thread; a failure is retried on the next tick.
             self._con = store.connect(self._db_path)
             self._limits = LimitTracker(self._con, self._status_path)
+            # What earlier runs read under the same rules, so a restart reads only new or changed files (D-048).
+            for rel, (mtime_ns, size, problems) in store.read_files(self._con, READ_RULES).items():
+                self._seen[self._archive / rel] = (mtime_ns, size)
+                self._problems[self._archive / rel] = problems
         archive_sessions(self._source, self._archive)
         read = 0
         for path in _archived_files(self._archive):
@@ -93,8 +97,10 @@ class RefreshWorker(QObject):
                 continue
             parsed = read_token_rows(self._archive, path)
             store.add_token_rows(self._con, parsed.rows)
-            store.save_project_cwd(self._con, path.relative_to(self._archive).parts[0], parsed.cwd)
+            rel = path.relative_to(self._archive)
+            store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
             # Marked as read only once stored, so a failed refresh reads the file again.
+            store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES)
             self._seen[path] = version
             self._problems[path] = parsed.problems
             read += 1

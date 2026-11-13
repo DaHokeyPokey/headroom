@@ -99,6 +99,42 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))
         self.assertEqual(self.results[-1].format_problems, 1)  # counted once, not once per refresh
 
+    def restart(self) -> tuple[RefreshWorker, list]:
+        """Stop the worker and start a new one on the same folders and database, as an app restart does."""
+        self.worker.stop()
+        again = RefreshWorker(self.source, self.archive, self.archive.parent / "usage.duckdb", self.status_path)
+        self.addCleanup(again.stop)
+        results = []
+        again.refreshed.connect(results.append)
+        return again, results
+
+    def test_a_restart_reads_only_new_or_changed_files(self):
+        # D-048: what was read is kept in the database, so a restart does not read the whole archive again.
+        self.write_session(assistant("msg_1", "req_1"), "not json")
+        self.worker.start()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+            again.start()
+            self.assertEqual(read.call_count, 0)
+            self.write_session(assistant("msg_2", "req_2"))
+            again.run_cycle()
+            self.assertEqual(read.call_count, 1)
+
+        self.assertEqual(results[0].format_problems, 1)  # kept across the restart
+        self.assertEqual(results[-1].totals, (20, 40, 60, 80, 200))
+
+    def test_a_restart_reads_every_file_again_when_the_read_rules_change(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.start()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+                again.start()
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
+
     def test_a_failed_refresh_is_logged_and_the_next_one_runs(self):
         self.write_session(assistant())
 
