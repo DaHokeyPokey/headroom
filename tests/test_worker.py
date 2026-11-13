@@ -269,6 +269,24 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(self.results[-1].totals, (0, 0, 0, 0, 0))  # what a clean read of this file gives
 
+    def test_a_checkpoint_saved_before_the_no_newline_rule_is_read_again(self):
+        # PR #3 review 3: rules 2 gave such a file a digest, so text appended straight after it passed as an append.
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_1", "req_1")))  # complete but with no newline: still counted (D-038)
+        self.worker.run_cycle()
+        archived = self.archive / PROJECT / "sess-1.jsonl"
+        rel = f"{PROJECT}/sess-1.jsonl"
+        mtime_ns, size, problems, _, _ = worker_module.store.read_files(self.worker._con)[rel]
+        digest = worker_module._digest(archived, size)
+        worker_module.store.save_read_file(self.worker._con, rel, mtime_ns, size, problems, 2, digest)  # as 6906367
+        again, results = self.restart()
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_2", "req_2")))  # appended straight after it, with no newline between
+
+        again.start()
+
+        self.assertEqual(results[0].totals, (0, 0, 0, 0, 0))  # what a clean read of this file gives
+
     def test_a_failed_setup_is_retried_in_full(self):
         # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
         self.write_session(assistant("msg_1", "req_1"))
