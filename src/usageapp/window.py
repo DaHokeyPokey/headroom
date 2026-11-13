@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QProgressBar,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -178,13 +179,20 @@ def top_projects_card() -> tuple[QFrame, Show]:
     empty = QLabel(objectName="muted")
     layout.addWidget(empty)
     rows = add_rows(layout, ["", "", ""])
+    for name, _ in rows:
+        # A long name is clipped to the card instead of widening the window; its tooltip shows all of it. The
+        # explicit minimum matters: without it the layout falls back to the label's full text width.
+        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        name.setMinimumWidth(1)
     updated = add_updated(layout)
 
     def show(refresh: Refresh | None, now: datetime) -> None:
         top = refresh.by_project[:3] if refresh else []
         set_text(empty, "" if top else NO_TOKENS)
         for (name, value), project in zip_longest(rows, top):
-            set_text(name, project_label(project[0], project[1], short=True) if project else "")
+            label = project_label(project[0], project[1], short=True) if project else ""
+            set_text(name, label)
+            name.setToolTip(label)
             set_text(value, compact(project[6]) if project else "")
         set_text(updated, stamp(refresh.refreshed_at) if refresh else "")
 

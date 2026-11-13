@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
 
-from PySide6.QtWidgets import QApplication, QLabel, QTableWidget
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QTableWidget
 
 from usageapp.limits import LimitReading
 from usageapp.window import (
@@ -31,6 +31,20 @@ CANT_READ = "statusline-last.json can't be read"
 def local(*args) -> datetime:
     """A local wall-clock time, so the expected text does not depend on the machine's time zone."""
     return datetime(*args).astimezone()
+
+
+REFRESH = Refresh(
+    refreshed_at=local(2026, 11, 13, 14, 35),
+    totals=(1_200_000, 384_000, 2_200_000, 18_600_000, 22_384_000),
+    by_day=[(date(2026, 11, 12), 1, 2, 3, 4, 10), (date(2026, 11, 13), 5, 6, 7, 8, 26)],
+    by_project=[
+        ("D--made-up", "D:\\made\\up", 1_000_000, 0, 0, 0, 1_000_000),
+        ("D--other", None, 5, 0, 0, 0, 5),
+    ],
+    limits={"five_hour": None, "seven_day": None},
+    limit_file_state="missing",
+    format_problems=2,
+)
 
 
 def reading(resets_at: datetime, percent: float = 62.4) -> LimitReading:
@@ -134,21 +148,11 @@ class MainWindowTest(unittest.TestCase):
         self.assertIn(NO_LIMITS, texts)
         self.assertNotIn("22.4M", texts)  # no sample numbers left
 
+    def tables(self) -> dict[str, QTableWidget]:
+        return {table.accessibleName(): table for table in self.window.findChildren(QTableWidget)}
+
     def test_a_refresh_fills_every_page(self):
-        self.window.show_refresh(
-            Refresh(
-                refreshed_at=local(2026, 11, 13, 14, 35),
-                totals=(1_200_000, 384_000, 2_200_000, 18_600_000, 22_384_000),
-                by_day=[(date(2026, 11, 12), 1, 2, 3, 4, 10), (date(2026, 11, 13), 5, 6, 7, 8, 26)],
-                by_project=[
-                    ("D--made-up", "D:\\made\\up", 1_000_000, 0, 0, 0, 1_000_000),
-                    ("D--other", None, 5, 0, 0, 0, 5),
-                ],
-                limits={"five_hour": None, "seven_day": None},
-                limit_file_state="missing",
-                format_problems=2,
-            )
-        )
+        self.window.show_refresh(REFRESH)
         texts = self.texts()
         # Input, output, cache read, and cache write, from store order (input, output, cache write, cache read).
         for text in ("22.4M", "1.2M", "384K", "18.6M", "2.2M", "Last Updated: 14:35 (2026-11-13)", "up", NOT_FOUND):
@@ -156,7 +160,7 @@ class MainWindowTest(unittest.TestCase):
         self.assertNotIn(NO_TOKENS, texts)
         self.assertIn(banner_text(2, False), texts)
 
-        tables = {table.accessibleName(): table for table in self.window.findChildren(QTableWidget)}
+        tables = self.tables()
         days = tables["Tokens by day"]
         self.assertEqual([days.item(0, column).text() for column in range(6)], ["2026-11-13", "5", "6", "7", "8", "26"])
         projects = tables["Projects"]
@@ -168,3 +172,19 @@ class MainWindowTest(unittest.TestCase):
         self.window.show_failure("OSError")
         self.assertIn(banner_text(2, True), self.texts())
         self.assertIn("22.4M", self.texts())  # the last data stays
+
+    def test_a_long_project_name_does_not_widen_the_window(self):
+        # PR #3 review: a valid 133-character folder name grew the window past 2,000 pixels. Measured on the card
+        # that holds the name: offscreen, the window's own minimum is set by other pages and their fonts.
+        card = next(frame for frame in self.window.findChildren(QFrame) if frame.accessibleName() == "Top projects")
+        self.window.show()
+        self.addCleanup(self.window.close)
+        self.window.show_refresh(REFRESH)
+        APP.processEvents()
+        usual = card.minimumSizeHint().width()
+        name = "D--" + "x" * 130
+        self.window.show_refresh(REFRESH._replace(by_project=[(name, None, 1, 0, 0, 0, 1)]))
+        APP.processEvents()
+
+        self.assertEqual(card.minimumSizeHint().width(), usual)
+        self.assertIn(name, {label.toolTip() for label in self.window.findChildren(QLabel)})
