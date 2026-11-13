@@ -130,7 +130,8 @@ class RefreshWorker(QObject):
 def _archived_files(archive: Path) -> Iterator[Path]:
     """Every archived *.jsonl file, without following links, as the archive itself does (D-033). A folder that
     cannot be listed fails the refresh, so the pages never show a refresh that missed files."""
-    if is_link(archive) or not archive.is_dir():  # not created until the first copy
+    # The copier's root rule: never through a linked archive or app folder.
+    if is_link(archive) or is_link(archive.parent) or not archive.is_dir():  # not created until the first copy
         return
     for dirpath, dirnames, filenames in os.walk(archive, onerror=_raise):
         here = Path(dirpath)

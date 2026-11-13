@@ -6,9 +6,17 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile, QMetaObject, Qt, QThread
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from usageapp.paths import app_data_dir, archive_dir, claude_projects_dir
+from usageapp.paths import app_data_dir, archive_dir, claude_projects_dir, is_link
 from usageapp.window import build_main_window
 from usageapp.worker import RefreshWorker
+
+
+def data_folder_problem(data: Path) -> str | None:
+    """Why the app folder must not be used, or None. Checked before the lock, log, or database is created in it,
+    with the archive copier's rule: never write through a linked app folder (D-033)."""
+    if is_link(data) or is_link(data.parent):
+        return f"usageapp did not start: its data folder ({data}) or the folder above it is a link."
+    return None
 
 
 def take_lock(path: Path) -> QLockFile | None:
@@ -31,6 +39,10 @@ def main() -> int:
     app = QApplication(sys.argv)
     # Startup file steps run before the event loop starts, like reading style.qss below (D-029).
     data = app_data_dir()
+    problem = data_folder_problem(data)
+    if problem:
+        QMessageBox.warning(None, "usageapp", problem)
+        return 1
     data.mkdir(parents=True, exist_ok=True)
     # Taken before any archive or database work, so a second copy never touches them (CSC-008).
     lock = take_lock(data / "usageapp.lock")

@@ -11,10 +11,11 @@ from unittest import mock
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Slot
 
+from tests.test_archive import make_dir_link
 from tests.test_limits import GOOD, WRITTEN, status
 from tests.test_sessions import assistant
 from usageapp import worker as worker_module
-from usageapp.__main__ import take_lock
+from usageapp.__main__ import data_folder_problem, take_lock
 from usageapp.worker import RefreshWorker
 
 # Signals between threads and QLockFile's owner check need an application object.
@@ -174,6 +175,16 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(self.failures, ["PermissionError"])
         self.assertEqual(len(self.results), 1)  # the pages keep the last good refresh and its time
 
+    def test_an_archive_below_a_linked_app_folder_is_not_read(self):
+        # PR #3 review: the scanner gets the copier's root checks, so it never reads through a linked app folder.
+        real_app = self.archive.parent.parent / "elsewhere"
+        (real_app / "archive" / PROJECT).mkdir(parents=True)
+        (real_app / "archive" / PROJECT / "sess-1.jsonl").write_text(json.dumps(assistant()) + "\n", encoding="utf-8")
+        linked_app = self.archive.parent.parent / "linked-app"
+        make_dir_link(real_app, linked_app)
+
+        self.assertEqual(list(worker_module._archived_files(linked_app / "archive")), [])
+
     def test_a_failed_refresh_is_logged_and_the_next_one_runs(self):
         self.write_session(assistant())
 
@@ -233,6 +244,26 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIn("sess-1.jsonl", text)  # the format problem names its file
         self.assertNotIn(SECRET, text)
         self.assertNotIn(SECRET, repr(self.results))
+
+
+class DataFolderTest(unittest.TestCase):
+    """PR #3 review: startup checks the app folder before it creates the lock, log, or database in it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_a_plain_folder_is_accepted_even_before_it_exists(self):
+        self.assertIsNone(data_folder_problem(self.root / "usageapp"))
+
+    def test_a_linked_app_folder_or_parent_is_refused(self):
+        (self.root / "real" / "usageapp").mkdir(parents=True)
+        make_dir_link(self.root / "real" / "usageapp", self.root / "usageapp")
+        make_dir_link(self.root / "real", self.root / "linked-parent")
+        for folder in (self.root / "usageapp", self.root / "linked-parent" / "usageapp"):
+            with self.subTest(folder=folder):
+                self.assertIn("is a link", data_folder_problem(folder))
 
 
 class SingleInstanceLockTest(unittest.TestCase):
