@@ -87,7 +87,10 @@ def _token_row(entry: dict, project: str) -> TokenRow | None:
     message = entry.get("message")
     if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
         return None
-    ids = (message.get("id"), entry.get("requestId"), entry.get("timestamp"), entry.get("sessionId"), message.get("model"))
+    # Newer Claude Code versions sometimes write only requestRef. It stands in only when requestId is absent, since
+    # a response is written all one way or all the other, so its lines never split across two keys (D-047).
+    request_id = entry["requestId"] if "requestId" in entry else entry.get("requestRef")
+    ids = (message.get("id"), request_id, entry.get("timestamp"), entry.get("sessionId"), message.get("model"))
     tokens = tuple(message["usage"].get(field) for field in USAGE_FIELDS)
     if not all(_storable(v) for v in ids) or not all(type(v) is int and 0 <= v <= MAX_COUNT for v in tokens):
         return None
