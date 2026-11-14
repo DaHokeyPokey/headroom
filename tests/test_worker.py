@@ -526,6 +526,24 @@ class DataFolderTest(unittest.TestCase):
             with self.subTest(folder=folder):
                 self.assertIn("is a link", data_folder_problem(folder))
 
+    def test_a_folder_that_cannot_be_inspected_is_a_startup_error_not_a_link(self):
+        # PR #3 review 4: a permission error on a plain folder was reported as a linked data folder.
+        data = self.root / "usageapp"
+        data.mkdir()
+        real = Path.lstat
+        for blocked in (data, self.root):
+            with self.subTest(blocked=blocked):
+
+                def denied(path):
+                    if path == blocked:
+                        raise PermissionError("denied")
+                    return real(path)
+
+                with mock.patch.object(Path, "lstat", denied):
+                    problem = data_folder_problem(data)
+                self.assertIn("cannot write to its data folder", problem)
+                self.assertNotIn("is a link", problem)
+
     def test_a_file_where_the_app_folder_should_be_is_a_startup_error(self):
         # PR #3 review 2: creating the folder raised before any window, with no message.
         (self.root / "usageapp").write_text("made-up file", encoding="utf-8")

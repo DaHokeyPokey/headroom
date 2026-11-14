@@ -6,16 +6,25 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile, QMetaObject, Qt, QThread
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from usageapp.paths import app_data_dir, archive_dir, claude_projects_dir, is_link
+from usageapp.paths import app_data_dir, archive_dir, claude_projects_dir, is_link_entry
 from usageapp.window import build_main_window
 from usageapp.worker import RefreshWorker
+
+DATA_FOLDER_ERROR = "usageapp did not start: it cannot write to its data folder."
 
 
 def data_folder_problem(data: Path) -> str | None:
     """Why the app folder must not be used, or None. Checked before the lock, log, or database is created in it,
     with the archive copier's rule: never write through a linked app folder (D-033)."""
-    if is_link(data) or is_link(data.parent):
-        return f"usageapp did not start: its data folder ({data}) or the folder above it is a link."
+    for folder in (data, data.parent):
+        try:
+            entry = folder.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:  # is_link counts this as a link, but it is an I/O problem (PR #3 review 4)
+            return DATA_FOLDER_ERROR
+        if is_link_entry(entry):
+            return f"usageapp did not start: its data folder ({data}) or the folder above it is a link."
     return None
 
 
@@ -66,7 +75,7 @@ def main() -> int:
     try:
         lock = prepare_data_folder(data)
     except OSError:
-        QMessageBox.warning(None, "usageapp", "usageapp did not start: it cannot write to its data folder.")
+        QMessageBox.warning(None, "usageapp", DATA_FOLDER_ERROR)
         return 1
     if lock is None:
         QMessageBox.information(None, "usageapp", "usageapp is already running.")
