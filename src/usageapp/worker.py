@@ -32,6 +32,7 @@ class Refresh(NamedTuple):
     limit_file_state: str  # LimitTracker.file_state
     format_problems: int  # lines across the archive that failed the format check (D-022)
     archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
+    copy_failures: int = 0  # Claude Code folders or files that could not be listed or copied, as archive_sessions
 
 
 class RefreshWorker(QObject):
@@ -105,9 +106,9 @@ class RefreshWorker(QObject):
     def _cycle(self) -> Refresh:
         if self._con is None:
             self._open()
-        archive_error = None
+        archive_error, copy_failures = None, 0
         try:
-            self._read_archive()
+            copy_failures = self._read_archive()
             con = self._con
             self._tokens = (
                 datetime.now(UTC), store.token_totals(con), store.tokens_by_day(con), store.tokens_by_project(con)
@@ -126,11 +127,13 @@ class RefreshWorker(QObject):
             limit_file_state=self._limits.file_state,
             format_problems=sum(self._problems.values()),
             archive_error=archive_error,
+            copy_failures=copy_failures,
         )
 
-    def _read_archive(self) -> None:
-        """Copy from Claude Code, then read new or changed archived files into the database, or raise."""
-        archive_sessions(self._source, self._archive)
+    def _read_archive(self) -> int:
+        """Copy from Claude Code, then read new or changed archived files into the database, or raise. Returns how
+        many Claude Code folders or files could not be listed or copied; the rest are still read."""
+        _, copy_failures = archive_sessions(self._source, self._archive)
         files = [(path, _version(path)) for path in _archived_files(self._archive)]
         # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
         # lost it. A rebuild would drop its rows, and any refresh would show the archive as whole, so it fails (D-051).
@@ -182,6 +185,7 @@ class RefreshWorker(QObject):
             raise
         self._seen, self._problems, self._rebuild = seen, problems, False
         log.info("Read %d archived session file(s)", len(changed))
+        return copy_failures
 
 
 def _version(path: Path) -> tuple[int, int]:

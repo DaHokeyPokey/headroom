@@ -27,6 +27,10 @@ from usageapp.worker import Refresh
 NO_TOKENS = "No token data yet"
 NO_LIMITS = "No limit data yet — send a message in Claude Code"
 FAILED = "The last refresh failed. Trying again in a minute."
+COPY_FAILED = (
+    "Some session files could not be copied from Claude Code, so token totals may be behind. "
+    "Details are in usageapp.log."
+)
 FILE_LINES = {
     "missing": "statusline-last.json not found",
     "refused": "statusline-last.json can't be read",
@@ -80,12 +84,15 @@ def limit_view(
     return f"{percent}%", percent, note, file_line, stamp(reading.updated_at)
 
 
-def banner_text(format_problems: int, failed: bool) -> str:
-    """The strip above the tabs: the D-022 format-problem count, then a failed refresh. Empty hides it."""
+def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> str:
+    """The strip above the tabs: the D-022 format-problem count, an incomplete copy from Claude Code, then a failed
+    refresh. Empty hides it."""
     lines = []
     if format_problems:
         noun = "line" if format_problems == 1 else "lines"
         lines.append(f"{format_problems} session {noun} failed the format check. File names are in usageapp.log.")
+    if copy_failures:
+        lines.append(COPY_FAILED)
     if failed:
         lines.append(FAILED)
     return "\n".join(lines)
@@ -319,7 +326,8 @@ class MainWindow(QMainWindow):
     def show_refresh(self, refresh: Refresh) -> None:
         self._last = refresh
         self._draw(refresh)
-        set_text(self._banner, banner_text(refresh.format_problems, refresh.archive_error is not None))
+        failed = refresh.archive_error is not None
+        set_text(self._banner, banner_text(refresh.format_problems, failed, refresh.copy_failures))
 
     @Slot(str)
     def show_failure(self, error_type: str) -> None:

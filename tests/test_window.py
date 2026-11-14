@@ -26,6 +26,10 @@ from usageapp.worker import Refresh
 APP = QApplication.instance() or QApplication([])
 
 FAILED = "The last refresh failed. Trying again in a minute."
+COPY_FAILED = (
+    "Some session files could not be copied from Claude Code, so token totals may be behind. "
+    "Details are in usageapp.log."
+)
 NOT_FOUND = "statusline-last.json not found"
 CANT_READ = "statusline-last.json can't be read"
 
@@ -84,6 +88,7 @@ class FormatTest(unittest.TestCase):
             banner_text(12, True),
             f"12 session lines failed the format check. File names are in usageapp.log.\n{FAILED}",
         )
+        self.assertEqual(banner_text(0, False, 3), COPY_FAILED)  # PR #3 review 4
 
     def test_project_labels(self):
         self.assertEqual(project_label("D--made-up", "D:\\made\\up"), "D:\\made\\up")
@@ -266,3 +271,10 @@ class MainWindowTest(unittest.TestCase):
         self.assertIn(NO_TOKENS, texts)
         self.assertNotIn("Last Updated: 14:35 (2026-11-13)", texts)  # no token time without a good token refresh
         self.assertIn(banner_text(2, True), texts)
+
+    def test_an_incomplete_copy_is_shown_in_the_banner(self):
+        # PR #3 review 4: the pages showed a fresh time with no sign that some files were not copied.
+        self.window.show_refresh(REFRESH._replace(copy_failures=1))
+
+        self.assertIn(banner_text(2, False, 1), self.texts())
+        self.assertIn(COPY_FAILED, banner_text(2, False, 1))

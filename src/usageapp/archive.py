@@ -20,16 +20,29 @@ log = logging.getLogger(__name__)
 _run_lock = threading.Lock()
 
 
-def archive_sessions(source: Path, archive: Path) -> int:
-    """Copy new or changed *.jsonl files from source into archive. Returns the number copied."""
+class _Refused(OSError):
+    """A copy refused on purpose. Its message is a fixed reason, safe to log."""
+
+
+def archive_sessions(source: Path, archive: Path) -> tuple[int, int]:
+    """Copy new or changed *.jsonl files from source into archive. Returns (copied, failed): failed counts folders
+    that could not be listed and files that could not be copied, so the pages can say totals may be behind.
+    Something missing has nothing to copy, so it does not count."""
     with _run_lock:
         # Never read through a linked projects or .claude folder, or write through a linked archive or app folder.
         for root in (source, source.parent, archive, archive.parent):
             if is_link(root):
                 log.warning("Archive skipped: %s is a link", root.name)
-                return 0
-        copied = 0
-        for dirpath, dirnames, filenames in os.walk(source, onerror=_log_walk_error):
+                return 0, 1
+        copied = failed = 0
+
+        def walk_error(exc: OSError) -> None:
+            nonlocal failed
+            log.warning("Could not list %s: %s", Path(exc.filename or "").name, type(exc).__name__)
+            if not isinstance(exc, FileNotFoundError):
+                failed += 1
+
+        for dirpath, dirnames, filenames in os.walk(source, onerror=walk_error):
             here = Path(dirpath)
             # os.walk follows junctions on Windows, so linked folders are pruned here.
             dirnames[:] = [d for d in dirnames if not is_link(here / d)]
@@ -41,14 +54,13 @@ def archive_sessions(source: Path, archive: Path) -> int:
                     if _copy_if_changed(src, archive, src.relative_to(source)):
                         copied += 1
                 except OSError as exc:
-                    # File names only: never log session contents.
-                    log.warning("Could not archive %s: %s", name, type(exc).__name__)
+                    # File names and fixed reasons only: never log session contents.
+                    reason = str(exc) if isinstance(exc, _Refused) else type(exc).__name__
+                    log.warning("Could not archive %s: %s", name, reason)
+                    if not isinstance(exc, FileNotFoundError):
+                        failed += 1
         log.info("Archived %d session file(s)", copied)
-        return copied
-
-
-def _log_walk_error(exc: OSError) -> None:
-    log.warning("Could not list %s: %s", Path(exc.filename or "").name, type(exc).__name__)
+        return copied, failed
 
 
 def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
@@ -56,13 +68,11 @@ def _copy_if_changed(src: Path, archive: Path, rel: Path) -> bool:
     # A junction inside the archive could send transcripts, which may hold secrets, outside it,
     # so the folders are checked before anything at the destination is read.
     if any(is_link(archive.joinpath(*rel.parts[:i])) for i in range(1, len(rel.parts))):
-        log.warning("Could not archive %s: an archive folder is a link", src.name)
-        return False
+        raise _Refused("an archive folder is a link")
     src_stat = src.stat()
     dest_stat = _archived(dest)
     if dest_stat and not stat.S_ISREG(dest_stat.st_mode):
-        log.warning("Could not archive %s: the archived entry is not a file", src.name)
-        return False
+        raise _Refused("the archived entry is not a file")
     if dest_stat:
         if (dest_stat.st_size, dest_stat.st_mtime_ns) == (src_stat.st_size, src_stat.st_mtime_ns):
             return False

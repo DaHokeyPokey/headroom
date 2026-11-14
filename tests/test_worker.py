@@ -310,6 +310,23 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIsNone(result.refreshed_at)
         self.assertEqual(result.by_project, [])
 
+    def test_an_incomplete_copy_is_reported_and_what_was_copied_is_still_read(self):
+        # PR #3 review 4: a refresh after an incomplete copy looked whole, so totals fell behind with no warning.
+        self.write_session(assistant("msg_1", "req_1"))
+        real = worker_module.archive_sessions
+
+        def one_failed(source, archive):
+            copied, _ = real(source, archive)
+            return copied, 1
+
+        with mock.patch.object(worker_module, "archive_sessions", one_failed):
+            self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual(result.copy_failures, 1)
+        self.assertIsNone(result.archive_error)
+        self.assertEqual(result.totals[-1], 100)
+
     def test_text_appended_to_a_counted_last_line_without_a_newline_rebuilds(self):
         # PR #3 review 2: the merged line no longer parses, so the row it held must not stay.
         with open(self.session, "a", encoding="utf-8") as f:
