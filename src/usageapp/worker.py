@@ -24,13 +24,14 @@ REFRESH_MS = 60_000
 class Refresh(NamedTuple):
     """One refresh's results for the pages: counts, paths, and readings, never conversation text."""
 
-    refreshed_at: datetime  # UTC; the token cards' last-updated time (D-030)
+    refreshed_at: datetime | None  # UTC; the token cards' last-updated time (D-030), None before a good token read
     totals: tuple[int, int, int, int, int]  # as store.token_totals
     by_day: list  # as store.tokens_by_day
     by_project: list  # as store.tokens_by_project
     limits: dict[str, LimitReading | None]
     limit_file_state: str  # LimitTracker.file_state
     format_problems: int  # lines across the archive that failed the format check (D-022)
+    archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
 
 
 class RefreshWorker(QObject):
@@ -53,6 +54,7 @@ class RefreshWorker(QObject):
         self._seen: dict[Path, tuple[int, int, str | None]] = {}  # archived file -> (modified ns, size, digest)
         self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
+        self._tokens: tuple | None = None  # the last good token read: (time, totals, by day, by project)
 
     @Slot()
     def start(self) -> None:
@@ -103,6 +105,31 @@ class RefreshWorker(QObject):
     def _cycle(self) -> Refresh:
         if self._con is None:
             self._open()
+        archive_error = None
+        try:
+            self._read_archive()
+            con = self._con
+            self._tokens = (
+                datetime.now(UTC), store.token_totals(con), store.tokens_by_day(con), store.tokens_by_project(con)
+            )
+        except Exception as exc:  # limits have their own file, so an archive failure must not stop them (review 4)
+            log.error("Archive refresh failed: %s", type(exc).__name__)
+            archive_error = type(exc).__name__
+        refreshed_at, totals, by_day, by_project = self._tokens or (None, (0, 0, 0, 0, 0), [], [])
+        limits = self._limits.refresh()
+        return Refresh(
+            refreshed_at=refreshed_at,
+            totals=totals,
+            by_day=by_day,
+            by_project=by_project,
+            limits=limits,
+            limit_file_state=self._limits.file_state,
+            format_problems=sum(self._problems.values()),
+            archive_error=archive_error,
+        )
+
+    def _read_archive(self) -> None:
+        """Copy from Claude Code, then read new or changed archived files into the database, or raise."""
         archive_sessions(self._source, self._archive)
         files = [(path, _version(path)) for path in _archived_files(self._archive)]
         # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
@@ -155,16 +182,6 @@ class RefreshWorker(QObject):
             raise
         self._seen, self._problems, self._rebuild = seen, problems, False
         log.info("Read %d archived session file(s)", len(changed))
-        limits = self._limits.refresh()
-        return Refresh(
-            refreshed_at=datetime.now(UTC),
-            totals=store.token_totals(self._con),
-            by_day=store.tokens_by_day(self._con),
-            by_project=store.tokens_by_project(self._con),
-            limits=limits,
-            limit_file_state=self._limits.file_state,
-            format_problems=sum(self._problems.values()),
-        )
 
 
 def _version(path: Path) -> tuple[int, int]:

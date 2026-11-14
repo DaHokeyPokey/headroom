@@ -169,7 +169,7 @@ def token_card() -> tuple[QFrame, Show]:
         set_text(empty, "" if has_rows else NO_TOKENS)
         for (_, value), (_, index) in zip(rows, HOME_ROWS):
             value.setText(compact(refresh.totals[index]) if has_rows else "—")
-        set_text(updated, stamp(refresh.refreshed_at) if refresh else "")
+        set_text(updated, stamp(refresh.refreshed_at) if refresh and refresh.refreshed_at else "")
 
     return card, show
 
@@ -194,7 +194,7 @@ def top_projects_card() -> tuple[QFrame, Show]:
             set_text(name, label)
             name.setToolTip(label)
             set_text(value, compact(project[6]) if project else "")
-        set_text(updated, stamp(refresh.refreshed_at) if refresh else "")
+        set_text(updated, stamp(refresh.refreshed_at) if refresh and refresh.refreshed_at else "")
 
     return card, show
 
@@ -319,7 +319,7 @@ class MainWindow(QMainWindow):
     def show_refresh(self, refresh: Refresh) -> None:
         self._last = refresh
         self._draw(refresh)
-        set_text(self._banner, banner_text(refresh.format_problems, False))
+        set_text(self._banner, banner_text(refresh.format_problems, refresh.archive_error is not None))
 
     @Slot(str)
     def show_failure(self, error_type: str) -> None:

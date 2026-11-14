@@ -66,6 +66,10 @@ class RefreshWorkerTest(unittest.TestCase):
         self.status_path.write_text(json.dumps(status()), encoding="utf-8")
         os.utime(self.status_path, (WRITTEN.timestamp(), WRITTEN.timestamp()))
 
+    def archive_errors(self) -> list[str]:
+        """The error types of refreshes whose archive part failed; their limits were still read (PR #3 review 4)."""
+        return [result.archive_error for result in self.results if result.archive_error]
+
     def test_one_refresh_archives_reads_stores_and_reads_limits(self):
         self.write_session(assistant("msg_1", "req_1"), assistant("msg_2", "req_2"))
         self.write_status()
@@ -200,7 +204,7 @@ class RefreshWorkerTest(unittest.TestCase):
         with mock.patch.object(worker_module, "read_token_rows", side_effect=second_file_fails):
             self.worker.run_cycle()
 
-        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(self.archive_errors(), ["OSError"])
         self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
         self.assertEqual(len(worker_module.store.read_files(self.worker._con)), 2)
         self.worker.run_cycle()
@@ -216,7 +220,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.rewrite_session(b"msg_2", b"msg_3")  # the appended record changes before the retry
         self.worker.run_cycle()
 
-        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(self.archive_errors(), ["OSError"])
         self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_1 and msg_3, not msg_2
 
     def test_an_entry_that_cannot_be_inspected_fails_the_refresh(self):
@@ -239,7 +243,7 @@ class RefreshWorkerTest(unittest.TestCase):
             self.worker.run_cycle()
 
         self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)  # D--other's rows kept
-        self.assertEqual(self.failures, ["PermissionError"])
+        self.assertEqual(self.archive_errors(), ["PermissionError"])
 
     def test_a_rebuild_with_a_read_file_missing_from_the_scan_fails(self):
         # PR #3 review 2: the archive never deletes, so a file read before and now missing means the scan is wrong.
@@ -253,7 +257,7 @@ class RefreshWorkerTest(unittest.TestCase):
         with mock.patch.object(worker_module, "_archived_files", return_value=only_one):
             self.worker.run_cycle()
 
-        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(self.archive_errors(), ["OSError"])
         self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
 
     def test_any_refresh_with_a_read_file_missing_from_the_scan_fails(self):
@@ -267,8 +271,44 @@ class RefreshWorkerTest(unittest.TestCase):
         with mock.patch.object(worker_module, "_archived_files", return_value=only_one):
             self.worker.run_cycle()
 
-        self.assertEqual(self.failures, ["OSError"])
-        self.assertEqual(len(self.results), 1)  # the pages keep the last good refresh and its time
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(self.results[-1][:4], self.results[0][:4])  # token pages keep the last good data and time
+
+    def test_limits_are_read_when_the_archive_refresh_fails(self):
+        # PR #3 review 4: an archive error stopped the limit cards updating until the archive was whole again.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.worker.run_cycle()
+        self.status_path.write_text(json.dumps(status(five=40)), encoding="utf-8")
+        later = WRITTEN.timestamp() + 60
+        os.utime(self.status_path, (later, later))
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=[]):  # a file read before is missing
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, [])
+        first, second = self.results
+        self.assertEqual(second.archive_error, "OSError")
+        self.assertEqual(second.limits["five_hour"].used_percentage, 40)
+        # The token cards keep the last good totals and their time.
+        self.assertEqual((second.refreshed_at, second.totals), (first.refreshed_at, first.totals))
+
+    def test_a_restart_whose_archive_refresh_fails_still_shows_the_stored_limits(self):
+        # PR #3 review 4: after a restart the limit cards said "No limit data yet" despite a stored reading.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=[]):
+            again.run_cycle()
+
+        [result] = results
+        self.assertEqual(result.archive_error, "OSError")
+        self.assertEqual(result.limits, GOOD)
+        # No token refresh has succeeded since the start, so the token cards show no data, as before.
+        self.assertIsNone(result.refreshed_at)
+        self.assertEqual(result.by_project, [])
 
     def test_text_appended_to_a_counted_last_line_without_a_newline_rebuilds(self):
         # PR #3 review 2: the merged line no longer parses, so the row it held must not stay.
@@ -321,7 +361,7 @@ class RefreshWorkerTest(unittest.TestCase):
             self.worker.run_cycle()
         self.worker.run_cycle()
 
-        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(self.archive_errors(), ["OSError"])
         self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_1 and msg_8, as a clean read gives
 
     def test_a_failed_setup_is_retried_in_full(self):
@@ -360,8 +400,8 @@ class RefreshWorkerTest(unittest.TestCase):
         with mock.patch("os.scandir", side_effect=scandir):
             self.worker.run_cycle()
 
-        self.assertEqual(self.failures, ["PermissionError"])
-        self.assertEqual(len(self.results), 1)  # the pages keep the last good refresh and its time
+        self.assertEqual(self.archive_errors(), ["PermissionError"])
+        self.assertEqual(self.results[-1][:4], self.results[0][:4])  # token pages keep the last good data and time
 
     def test_an_archive_below_a_linked_app_folder_is_not_read(self):
         # PR #3 review: the scanner gets the copier's root checks, so it never reads through a linked app folder.
@@ -380,13 +420,13 @@ class RefreshWorkerTest(unittest.TestCase):
             with self.assertLogs("usageapp", level="ERROR") as logs:
                 self.worker.start()
 
-        self.assertEqual(self.failures, ["RuntimeError"])
-        self.assertEqual(self.results, [])
+        self.assertEqual(self.archive_errors(), ["RuntimeError"])
+        self.assertIsNone(self.results[0].refreshed_at)  # no token data yet
         self.assertNotIn(SECRET, "\n".join(logs.output))
 
         self.worker.run_cycle()
 
-        self.assertEqual(self.results[0].totals, (10, 20, 30, 40, 100))  # the file was not marked as read
+        self.assertEqual(self.results[-1].totals, (10, 20, 30, 40, 100))  # the file was not marked as read
 
     def test_work_runs_off_the_main_thread_and_arrives_by_signal(self):
         self.write_session(assistant())

@@ -253,3 +253,16 @@ class MainWindowTest(unittest.TestCase):
         self.assertIn("62%", texts)  # the reading and its stamp stay
         self.assertIn("Last Updated: 11:58 (2026-11-13)", texts)
         self.assertIn(banner_text(2, True), texts)
+
+    def test_an_archive_failure_shows_new_limits_under_the_failure_banner(self):
+        # PR #3 review 4: limits have their own file, so an archive failure still brings their new readings.
+        limits = {"five_hour": reading(local(2026, 11, 13, 16, 55), 40), "seven_day": None}
+        no_tokens_yet = REFRESH._replace(refreshed_at=None, by_project=[], limits=limits, archive_error="OSError")
+
+        self.window.show_refresh(no_tokens_yet)
+
+        texts = self.texts()
+        self.assertIn("40%", texts)
+        self.assertIn(NO_TOKENS, texts)
+        self.assertNotIn("Last Updated: 14:35 (2026-11-13)", texts)  # no token time without a good token refresh
+        self.assertIn(banner_text(2, True), texts)
