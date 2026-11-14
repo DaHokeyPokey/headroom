@@ -181,6 +181,22 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
 
+    def test_a_database_with_token_rows_and_no_checkpoints_is_rebuilt(self):
+        # PR #3 review 4: a database from before archived_file (D-048) has token rows and no checkpoints, so nothing
+        # marked its rows as stale and the first read added to them: 200 tokens where a clean read gives 100.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.worker.stop()
+        con = worker_module.store.connect(self.archive.parent / "usage.duckdb")
+        con.execute("DELETE FROM archived_file")
+        con.close()
+        self.session.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")  # same path
+        again, results = self.restart()
+
+        again.run_cycle()
+
+        self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
+
     def rewrite_session(self, old: bytes, new: bytes):
         """Change the session file in place, keeping its size, as a rewrite would."""
         self.session.write_bytes(self.session.read_bytes().replace(old, new))

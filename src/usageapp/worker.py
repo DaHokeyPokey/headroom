@@ -97,7 +97,9 @@ class RefreshWorker(QObject):
         self._con, self._limits = con, limits
         # Rules can change how a response is keyed, and an upsert never removes the old row, so files read under
         # other rules mean the token rows are rebuilt from the archive (D-049), by the first refresh that commits.
-        self._rebuild = any(rules != READ_RULES for _, _, _, rules, _ in saved.values())
+        # So do no checkpoints: a database from before archived_file (D-048) can hold rows the archive no longer
+        # gives. On a new database the rebuild clears an empty table (PR #3 review 4).
+        self._rebuild = not saved or any(rules != READ_RULES for _, _, _, rules, _ in saved.values())
         # What earlier runs read, so a restart reads only new or changed files (D-048).
         for rel, (mtime_ns, size, problems, _, digest) in saved.items():
             self._seen[self._archive / rel] = (mtime_ns, size, digest)
@@ -149,7 +151,7 @@ class RefreshWorker(QObject):
             path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed
         )
         if self._rebuild:
-            log.warning("The read rules changed, so token rows are rebuilt from the archive")
+            log.warning("Files were read under other rules or none are recorded, so token rows are rebuilt")
         elif rewritten:
             log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
         rebuild = self._rebuild or rewritten
