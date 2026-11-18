@@ -55,6 +55,7 @@ class RefreshWorker(QObject):
         self._seen: dict[Path, tuple[int, int, str | None]] = {}  # archived file -> (modified ns, size, digest)
         self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
+        self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
         self._tokens: tuple | None = None  # the last good token read: (time, totals, by day, by project)
 
     @Slot()
@@ -91,10 +92,13 @@ class RefreshWorker(QObject):
         try:
             limits = LimitTracker(con, self._status_path)
             saved = store.read_files(con)
+            # A database from before archived_file (D-048) has rows but no checkpoints to show what the archive held,
+            # so a missing or linked archive would look empty and the rebuild would drop rows (PR #3 review 5).
+            legacy_rows = not saved and any(store.token_totals(con))
         except Exception:
             con.close()
             raise
-        self._con, self._limits = con, limits
+        self._con, self._limits, self._legacy_rows = con, limits, legacy_rows
         # Rules can change how a response is keyed, and an upsert never removes the old row, so files read under
         # other rules mean the token rows are rebuilt from the archive (D-049), by the first refresh that commits.
         # So do no checkpoints: a database from before archived_file (D-048) can hold rows the archive no longer
@@ -135,6 +139,8 @@ class RefreshWorker(QObject):
     def _read_archive(self) -> int:
         """Copy from Claude Code, then read new or changed archived files into the database, or raise. Returns how
         many Claude Code folders or files could not be listed or copied; the rest are still read."""
+        if self._legacy_rows:  # checked before copying, which would make a new archive in place of a missing one
+            _require_archive(self._archive)
         _, copy_failures = archive_sessions(self._source, self._archive)
         files = [(path, _version(path)) for path in _archived_files(self._archive)]
         # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
@@ -185,7 +191,7 @@ class RefreshWorker(QObject):
         except Exception:
             self._con.rollback()
             raise
-        self._seen, self._problems, self._rebuild = seen, problems, False
+        self._seen, self._problems, self._rebuild, self._legacy_rows = seen, problems, False, False
         log.info("Read %d archived session file(s)", len(changed))
         return copy_failures
 
@@ -236,6 +242,17 @@ def _confirmed_link(path: Path) -> bool:
     """A symlink, junction, or other reparse point. Unlike paths.is_link, an entry that cannot be inspected raises
     instead of counting as a link."""
     return is_link_entry(path.lstat())
+
+
+def _require_archive(archive: Path) -> None:
+    """Raise unless the app and archive folders are there and are not links, so a scan sees what was archived."""
+    try:
+        present = all(not _confirmed_link(folder) and folder.is_dir() for folder in (archive.parent, archive))
+    except FileNotFoundError:
+        present = False
+    if not present:
+        log.warning("Token rows are kept until the archive folder is back")
+        raise OSError("the archive folder is missing or is a link")
 
 
 def _raise(exc: OSError) -> None:

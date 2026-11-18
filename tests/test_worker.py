@@ -197,6 +197,33 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
 
+    def test_a_database_with_token_rows_and_no_checkpoints_waits_for_its_archive(self):
+        # PR #3 review 5: with no checkpoints, a moved archive looked empty, so the copy made a new archive holding only
+        # the sessions still in Claude Code, and the rebuild dropped the older rows with no warning.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.worker.stop()
+        con = worker_module.store.connect(self.archive.parent / "usage.duckdb")
+        con.execute("DELETE FROM archived_file")
+        con.close()
+        moved = self.archive.with_name("moved")
+        self.archive.rename(moved)
+        self.session.unlink()  # Claude Code removed the old session and holds a newer one
+        newer = self.session.with_name("sess-2.jsonl")
+        newer.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        again, results = self.restart()
+
+        again.run_cycle()
+        self.assertFalse(self.archive.exists())  # no new archive stands in for the missing one
+        make_dir_link(moved, self.archive)  # a linked archive is refused, so it cannot be read either
+        again.run_cycle()
+        self.archive.unlink()  # removes the link itself, never its target
+        moved.rename(self.archive)
+        again.run_cycle()
+
+        self.assertEqual([result.archive_error for result in results], ["OSError", "OSError", None])
+        self.assertEqual(results[-1].totals[-1], 200)  # the old row from the archive and the newer session
+
     def rewrite_session(self, old: bytes, new: bytes):
         """Change the session file in place, keeping its size, as a rewrite would."""
         self.session.write_bytes(self.session.read_bytes().replace(old, new))
