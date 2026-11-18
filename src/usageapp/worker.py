@@ -114,7 +114,11 @@ class RefreshWorker(QObject):
             self._open()
         archive_error, copy_failures = None, 0
         try:
-            copy_failures = self._read_archive()
+            if self._legacy_rows:  # checked before copying, which would make a new archive in place of a missing one
+                _require_archive(self._archive)
+            # Set before the scan, so a failed scan still shows that the copy was incomplete (PR #3 review 5).
+            _, copy_failures = archive_sessions(self._source, self._archive)
+            self._read_archive()
             con = self._con
             self._tokens = (
                 datetime.now(UTC), store.token_totals(con), store.tokens_by_day(con), store.tokens_by_project(con)
@@ -136,12 +140,8 @@ class RefreshWorker(QObject):
             copy_failures=copy_failures,
         )
 
-    def _read_archive(self) -> int:
-        """Copy from Claude Code, then read new or changed archived files into the database, or raise. Returns how
-        many Claude Code folders or files could not be listed or copied; the rest are still read."""
-        if self._legacy_rows:  # checked before copying, which would make a new archive in place of a missing one
-            _require_archive(self._archive)
-        _, copy_failures = archive_sessions(self._source, self._archive)
+    def _read_archive(self) -> None:
+        """Read new or changed archived files into the database, or raise."""
         files = [(path, _version(path)) for path in _archived_files(self._archive)]
         # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
         # lost it. A rebuild would drop its rows, and any refresh would show the archive as whole, so it fails (D-051).
@@ -193,7 +193,6 @@ class RefreshWorker(QObject):
             raise
         self._seen, self._problems, self._rebuild, self._legacy_rows = seen, problems, False, False
         log.info("Read %d archived session file(s)", len(changed))
-        return copy_failures
 
 
 def _version(path: Path) -> tuple[int, int]:

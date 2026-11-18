@@ -370,6 +370,25 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIsNone(result.archive_error)
         self.assertEqual(result.totals[-1], 100)
 
+    def test_an_incomplete_copy_is_reported_when_the_archive_scan_also_fails(self):
+        # PR #3 review 5: the copy count came back only after the scan and import, so a failed scan lost the copy
+        # warning and the banner showed only the failed refresh.
+        self.write_session(assistant("msg_1", "req_1"))
+        real = worker_module.archive_sessions
+
+        def one_failed(source, archive):
+            copied, _ = real(source, archive)
+            return copied, 1
+
+        with (
+            mock.patch.object(worker_module, "archive_sessions", one_failed),
+            mock.patch.object(worker_module, "_archived_files", side_effect=PermissionError(13, "made-up")),
+        ):
+            self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error), (1, "PermissionError"))
+
     def test_text_appended_to_a_counted_last_line_without_a_newline_rebuilds(self):
         # PR #3 review 2: the merged line no longer parses, so the row it held must not stay.
         with open(self.session, "a", encoding="utf-8") as f:
