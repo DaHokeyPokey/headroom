@@ -42,13 +42,26 @@ def archive_sessions(source: Path, archive: Path) -> tuple[int, int]:
             if not isinstance(exc, FileNotFoundError):
                 failed += 1
 
+        def skipped(path: Path) -> bool:
+            """True for a link or an entry gone since the listing. One that cannot be inspected is skipped too, but
+            logged and counted: is_link's "cannot tell" answer would hide it (PR #3 review 5)."""
+            nonlocal failed
+            try:
+                return is_link_entry(path.lstat())
+            except FileNotFoundError:
+                return True
+            except OSError as exc:
+                log.warning("Could not inspect %s: %s", path.name, type(exc).__name__)
+                failed += 1
+                return True
+
         for dirpath, dirnames, filenames in os.walk(source, onerror=walk_error):
             here = Path(dirpath)
             # os.walk follows junctions on Windows, so linked folders are pruned here.
-            dirnames[:] = [d for d in dirnames if not is_link(here / d)]
+            dirnames[:] = [d for d in dirnames if not skipped(here / d)]
             for name in filenames:
                 src = here / name
-                if not name.endswith(".jsonl") or is_link(src):
+                if not name.endswith(".jsonl") or skipped(src):
                     continue
                 try:
                     if _copy_if_changed(src, archive, src.relative_to(source)):

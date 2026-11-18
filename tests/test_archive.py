@@ -267,6 +267,24 @@ class ArchiveSessionsTest(unittest.TestCase):
         with mock.patch.object(archive.os, "walk", denied), self.assertLogs(archive.log, "WARNING"):
             self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 1))
 
+    def test_source_entries_that_cannot_be_inspected_are_counted(self):
+        # PR #3 review 5: is_link counts a failed lookup as a link, so such an entry was skipped with no warning or
+        # count, and the pages showed a fresh time while the totals were behind.
+        self.write("p/s.jsonl")
+        self.write("q/t.jsonl")
+        self.write("r/u.jsonl")
+        real = Path.lstat
+
+        def lstat(path):
+            if path.name in ("q", "u.jsonl"):  # a project folder and a session file
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat), self.assertLogs(archive.log, "WARNING"):
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (1, 2))
+
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+
     def test_a_file_removed_before_it_is_copied_is_not_counted(self):
         self.write("p/s.jsonl")
 
