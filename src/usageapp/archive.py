@@ -27,7 +27,7 @@ class _Refused(OSError):
 def archive_sessions(source: Path, archive: Path) -> tuple[int, int]:
     """Copy new or changed *.jsonl files from source into archive. Returns (copied, failed): failed counts folders
     that could not be listed and files that could not be copied, so the pages can say totals may be behind.
-    Something missing has nothing to copy, so it does not count."""
+    A source folder or file gone since the listing has nothing to copy, so it does not count."""
     with _run_lock:
         # Never read through a linked projects or .claude folder, or write through a linked archive or app folder.
         for root in (source, source.parent, archive, archive.parent):
@@ -70,7 +70,8 @@ def archive_sessions(source: Path, archive: Path) -> tuple[int, int]:
                     # File names and fixed reasons only: never log session contents.
                     reason = str(exc) if isinstance(exc, _Refused) else type(exc).__name__
                     log.warning("Could not archive %s: %s", name, reason)
-                    if not isinstance(exc, FileNotFoundError):
+                    # Only a source gone since the listing has nothing to copy, not a missing staging file or folder.
+                    if not (isinstance(exc, FileNotFoundError) and not os.path.lexists(src)):
                         failed += 1
         log.info("Archived %d session file(s)", copied)
         return copied, failed

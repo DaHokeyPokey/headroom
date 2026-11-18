@@ -286,11 +286,26 @@ class ArchiveSessionsTest(unittest.TestCase):
         self.assertEqual(self.archived("p/s.jsonl"), LINE)
 
     def test_a_file_removed_before_it_is_copied_is_not_counted(self):
-        self.write("p/s.jsonl")
+        src = self.write("p/s.jsonl")
 
-        with mock.patch.object(archive, "_copy_if_changed", side_effect=FileNotFoundError):
+        def removed(*_):
+            src.unlink()  # Claude Code removed it after the listing
+            raise FileNotFoundError(2, "made-up", str(src))
+
+        with mock.patch.object(archive, "_copy_if_changed", side_effect=removed):
             with self.assertLogs(archive.log, "WARNING"):
                 self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 0))
+
+    def test_a_missing_staging_file_is_counted_while_the_source_is_there(self):
+        # PR #3 review 5: every FileNotFoundError was taken for a source that had gone, so a copy that failed on the
+        # archive side went uncounted and the pages showed incomplete totals with no warning.
+        self.write("p/s.jsonl")
+
+        with (
+            mock.patch.object(archive.os, "replace", side_effect=FileNotFoundError(2, "made-up", "s.jsonl.tmp")),
+            self.assertLogs(archive.log, "WARNING"),
+        ):
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 1))
 
     def test_removed_source_file_keeps_archived_copy(self):
         src = self.write("p/s.jsonl")
