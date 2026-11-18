@@ -39,7 +39,8 @@ class ArchiveSessionsTest(unittest.TestCase):
         return path
 
     def run_archive(self):
-        return archive.archive_sessions(self.source, self.archive)
+        """The number of files copied."""
+        return archive.archive_sessions(self.source, self.archive)[0]
 
     def archived(self, rel):
         return (self.archive / rel).read_text(encoding="utf-8")
@@ -237,9 +238,74 @@ class ArchiveSessionsTest(unittest.TestCase):
 
     def test_unreadable_folder_is_logged(self):
         with self.assertLogs(archive.log, "WARNING") as logs:
-            self.assertEqual(archive.archive_sessions(self.root / "missing", self.archive), 0)
+            # No projects folder yet means nothing to copy, not an incomplete copy.
+            self.assertEqual(archive.archive_sessions(self.root / "missing", self.archive), (0, 0))
 
         self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not list missing: FileNotFoundError"])
+
+    def test_files_that_cannot_be_copied_are_counted_and_the_rest_are_copied(self):
+        # PR #3 review 4: the worker could not tell a copy was incomplete, so totals fell behind with no warning.
+        self.write("p/s.jsonl")
+        self.write("q/t.jsonl")
+        real = archive._copy_if_changed
+
+        def fails_for_s(src, *args):
+            if src.name == "s.jsonl":
+                raise PermissionError("denied")
+            return real(src, *args)
+
+        with mock.patch.object(archive, "_copy_if_changed", fails_for_s), self.assertLogs(archive.log, "WARNING"):
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (1, 1))
+
+        self.assertEqual(self.archived("q/t.jsonl"), LINE)
+
+    def test_folders_that_cannot_be_listed_are_counted(self):
+        def denied(top, onerror):
+            onerror(PermissionError(13, "denied", str(top / "p")))
+            return iter(())
+
+        with mock.patch.object(archive.os, "walk", denied), self.assertLogs(archive.log, "WARNING"):
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 1))
+
+    def test_source_entries_that_cannot_be_inspected_are_counted(self):
+        # PR #3 review 5: is_link counts a failed lookup as a link, so such an entry was skipped with no warning or
+        # count, and the pages showed a fresh time while the totals were behind.
+        self.write("p/s.jsonl")
+        self.write("q/t.jsonl")
+        self.write("r/u.jsonl")
+        real = Path.lstat
+
+        def lstat(path):
+            if path.name in ("q", "u.jsonl"):  # a project folder and a session file
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat), self.assertLogs(archive.log, "WARNING"):
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (1, 2))
+
+        self.assertEqual(self.archived("p/s.jsonl"), LINE)
+
+    def test_a_file_removed_before_it_is_copied_is_not_counted(self):
+        src = self.write("p/s.jsonl")
+
+        def removed(*_):
+            src.unlink()  # Claude Code removed it after the listing
+            raise FileNotFoundError(2, "made-up", str(src))
+
+        with mock.patch.object(archive, "_copy_if_changed", side_effect=removed):
+            with self.assertLogs(archive.log, "WARNING"):
+                self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 0))
+
+    def test_a_missing_staging_file_is_counted_while_the_source_is_there(self):
+        # PR #3 review 5: every FileNotFoundError was taken for a source that had gone, so a copy that failed on the
+        # archive side went uncounted and the pages showed incomplete totals with no warning.
+        self.write("p/s.jsonl")
+
+        with (
+            mock.patch.object(archive.os, "replace", side_effect=FileNotFoundError(2, "made-up", "s.jsonl.tmp")),
+            self.assertLogs(archive.log, "WARNING"),
+        ):
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 1))
 
     def test_removed_source_file_keeps_archived_copy(self):
         src = self.write("p/s.jsonl")
@@ -267,7 +333,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         make_dir_link(self.source, linked)
 
         with self.assertLogs(archive.log, "WARNING") as logs:
-            self.assertEqual(archive.archive_sessions(linked, self.archive), 0)
+            self.assertEqual(archive.archive_sessions(linked, self.archive), (0, 1))
 
         self.assertEqual(logs.output, ["WARNING:usageapp.archive:Archive skipped: linked-projects is a link"])
         self.assertFalse(self.archive.exists())
@@ -279,7 +345,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         make_dir_link(real, self.root / "linked-claude")
 
         with self.assertLogs(archive.log, "WARNING"):
-            self.assertEqual(archive.archive_sessions(self.root / "linked-claude" / "projects", self.archive), 0)
+            self.assertEqual(archive.archive_sessions(self.root / "linked-claude" / "projects", self.archive), (0, 1))
 
         self.assertFalse(self.archive.exists())
 
@@ -303,7 +369,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         make_dir_link(outside, self.archive / "p")
 
         with self.assertLogs(archive.log, "WARNING") as logs:
-            self.assertEqual(self.run_archive(), 1)
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (1, 1))
 
         self.assertIn("WARNING:usageapp.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
         self.assertEqual(list(outside.iterdir()), [])
@@ -372,7 +438,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         (self.archive / "p" / "s.jsonl").mkdir(parents=True)
 
         with self.assertLogs(archive.log, "WARNING") as logs:
-            self.assertEqual(self.run_archive(), 0)
+            self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 1))
 
         self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not archive s.jsonl: the archived entry is not a file"])
         self.assertTrue((self.archive / "p" / "s.jsonl").is_dir())

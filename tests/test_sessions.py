@@ -55,6 +55,31 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.rows, [ROW])
         self.assertEqual(result.problems, 0)
 
+    def test_request_ref_stands_in_for_a_missing_request_id(self):
+        # Newer Claude Code versions sometimes write requestRef and no requestId (D-047).
+        both = assistant()
+        both["requestRef"] = "ref-1"
+        partial = assistant(msg_id="msg_2", output_tokens=5)
+        full = assistant(msg_id="msg_2")
+        for line in (partial, full):
+            del line["requestId"]
+            line["requestRef"] = "ref-2"
+        empty_id = assistant(msg_id="msg_3")
+        empty_id["requestId"] = ""  # there but empty: still a format problem, never replaced by requestRef
+        empty_id["requestRef"] = "ref-3"
+
+        with self.assertLogs(sessions.log, "WARNING"):
+            result = self.read(both, partial, full, empty_id)
+
+        self.assertEqual(result.rows, [ROW, ROW._replace(message_id="msg_2", request_id="ref-2")])
+        self.assertEqual(result.problems, 1)
+
+    def test_a_row_from_a_last_line_without_a_newline_is_reported(self):
+        # D-050: such a row can vanish if text is appended without a newline, so the worker must not trust an append.
+        self.assertTrue(self.read(json.dumps(assistant())).open_row)
+        self.assertFalse(self.read(assistant()).open_row)
+        self.assertFalse(self.read(assistant(), '{"type": "assistant", "cut off').open_row)  # skipped, no row
+
     def test_duplicate_lines_produce_one_row(self):
         result = self.read(assistant(), assistant(), assistant(), assistant(msg_id="msg_2", req_id="req_2"))
 

@@ -1,35 +1,114 @@
-from PySide6.QtCore import Qt
+from collections.abc import Callable
+from datetime import UTC, datetime
+from itertools import zip_longest
+from pathlib import PureWindowsPath
+
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt, Slot
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QFrame,
     QGridLayout,
+    QHeaderView,
     QLabel,
     QMainWindow,
     QProgressBar,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-# Made-up numbers so the owner can judge the look. Story 003 replaces them.
-SAMPLE_USAGE = {
-    "5-hour usage": (62, "Resets in 2h 14m"),
-    "Weekly usage": (38, "Resets Monday 9:00 AM"),
+from usageapp.limits import LimitReading
+from usageapp.worker import Refresh
+
+NO_TOKENS = "No token data yet"
+NO_LIMITS = "No limit data yet — send a message in Claude Code"
+FAILED = "The last refresh failed. Trying again in a minute."
+COPY_FAILED = (
+    "Some session files could not be copied from Claude Code, so token totals may be behind. "
+    "Details are in usageapp.log."
+)
+FILE_LINES = {
+    "missing": "statusline-last.json not found",
+    "refused": "statusline-last.json can't be read",
+    "unreadable": "statusline-last.json can't be read",
 }
-SAMPLE_LIMITS_UPDATED = "Last Updated: 14:41 (2026-11-10)"
-SAMPLE_TOKENS_UPDATED = "Last Updated: 14:35 (2026-11-10)"
-SAMPLE_TOKEN_TOTAL = "22.4M"
-SAMPLE_TOKENS = {
-    "Input": "1.2M",
-    "Output": "384K",
-    "Cache read": "18.6M",
-    "Cache write": "2.2M",
-}
-SAMPLE_PROJECTS = {
-    "project-alpha": "11.9M",
-    "project-beta": "7.3M",
-    "project-gamma": "3.2M",
-}
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")  # fixed, so the text never follows the system locale
+COLUMNS = ("Input", "Output", "Cache write", "Cache read", "Total")  # the store's order for its five sums
+HOME_ROWS = (("Input", 0), ("Output", 1), ("Cache read", 3), ("Cache write", 2))  # label, index into the sums
+
+# Puts one refresh, or None before the first one, on screen.
+Show = Callable[[Refresh | None, datetime], None]
+
+
+def compact(count: int) -> str:
+    """The short form on the cards. Each limit is where the smaller unit would round up to 1000."""
+    if count >= 999_950_000:
+        return f"{count / 1_000_000_000:.1f}B"
+    if count >= 999_500:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.0f}K"
+    return str(count)
+
+
+def stamp(moment: datetime) -> str:
+    """The D-030 last-updated stamp, in local 24-hour time."""
+    return f"Last Updated: {moment.astimezone():%H:%M (%Y-%m-%d)}"
+
+
+def reset_note(window: str, resets_at: datetime, now: datetime, detailed: bool = False) -> str:
+    at = resets_at.astimezone()
+    if resets_at <= now:
+        return f"Reset at {at:%H:%M}, no reading since"  # D-031
+    days, minutes = divmod(int((resets_at - now).total_seconds()) // 60, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    wait = f"{days}d {hours}h" if days else f"{hours}h {minutes}m"
+    if detailed:
+        return f"Resets {at:%H:%M (%Y-%m-%d)}, in {wait}"
+    return f"Resets in {wait}" if window == "five_hour" else f"Resets {DAYS[at.weekday()]} {at:%H:%M}"
+
+
+def limit_view(
+    window: str, reading: LimitReading | None, file_state: str, now: datetime, detailed: bool = False
+) -> tuple[str, int, str, str, str]:
+    """Value, bar percent, note, status-file line, and stamp for one limit card (D-030, D-031)."""
+    file_line = FILE_LINES.get(file_state, "")
+    if reading is None:
+        return "—", 0, NO_LIMITS, file_line, ""
+    percent = round(reading.used_percentage)
+    note = reset_note(window, reading.resets_at, now, detailed)
+    return f"{percent}%", percent, note, file_line, stamp(reading.updated_at)
+
+
+def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> str:
+    """The strip above the tabs: the D-022 format-problem count, an incomplete copy from Claude Code, then a failed
+    refresh. Empty hides it."""
+    lines = []
+    if format_problems:
+        noun = "line" if format_problems == 1 else "lines"
+        lines.append(f"{format_problems} session {noun} failed the format check. File names are in usageapp.log.")
+    if copy_failures:
+        lines.append(COPY_FAILED)
+    if failed:
+        lines.append(FAILED)
+    return "\n".join(lines)
+
+
+def project_label(folder: str, cwd: str | None, short: bool = False) -> str:
+    """A project's cwd, or the cwd's last folder when short; the archive folder name when the cwd is unknown."""
+    if cwd is None:
+        return folder
+    return (PureWindowsPath(cwd).name or cwd) if short else cwd
+
+
+def set_text(label: QLabel, text: str) -> None:
+    """Empty text hides the label, so it leaves no gap. Call it once the label has a parent."""
+    label.setText(text)
+    label.setVisible(bool(text))
 
 
 def new_card(title: str) -> tuple[QFrame, QVBoxLayout]:
@@ -41,36 +120,132 @@ def new_card(title: str) -> tuple[QFrame, QVBoxLayout]:
     return card, layout
 
 
-def add_updated(layout: QVBoxLayout, updated: str) -> None:
+def add_updated(layout: QVBoxLayout) -> QLabel:
     layout.addStretch()
-    layout.addWidget(QLabel(updated, objectName="updated"))
+    updated = QLabel(objectName="updated")
+    layout.addWidget(updated)
+    return updated
 
 
-def usage_card(title: str, percent: int, note: str, updated: str) -> QFrame:
-    card, layout = new_card(title)
-    layout.addWidget(QLabel(f"{percent}%", objectName="bigValue"))
-    layout.addWidget(
-        QProgressBar(
-            value=percent,
-            textVisible=False,
-            accessibleName=f"{title}, percent used",
-        )
-    )
-    layout.addWidget(QLabel(note, objectName="muted"))
-    add_updated(layout, updated)
-    return card
-
-
-def add_rows(layout: QVBoxLayout, rows: dict[str, str]) -> None:
+def add_rows(layout: QVBoxLayout, names: list[str]) -> list[tuple[QLabel, QLabel]]:
+    """One name label and one value label per row."""
     grid = QGridLayout()
     grid.setColumnStretch(0, 1)
-    for index, (name, value) in enumerate(rows.items()):
-        grid.addWidget(QLabel(name, objectName="muted"), index, 0)
-        grid.addWidget(QLabel(value), index, 1, Qt.AlignmentFlag.AlignRight)
+    rows = []
+    for index, name in enumerate(names):
+        row = QLabel(name, objectName="muted"), QLabel()
+        grid.addWidget(row[0], index, 0)
+        grid.addWidget(row[1], index, 1, Qt.AlignmentFlag.AlignRight)
+        rows.append(row)
     layout.addLayout(grid)
+    return rows
 
 
-def home_page() -> QWidget:
+def limit_card(title: str, window: str, detailed: bool = False) -> tuple[QFrame, Show]:
+    card, layout = new_card(title)
+    value = QLabel(objectName="bigValue")
+    bar = QProgressBar(textVisible=False, accessibleName=f"{title}, percent used")
+    note, file_line = QLabel(objectName="muted"), QLabel(objectName="muted")
+    for widget in (value, bar, note, file_line):
+        layout.addWidget(widget)
+    updated = add_updated(layout)
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        reading, state = (refresh.limits[window], refresh.limit_file_state) if refresh else (None, "")
+        texts = limit_view(window, reading, state, now, detailed)
+        value.setText(texts[0])
+        bar.setValue(texts[1])
+        note.setText(texts[2])
+        set_text(file_line, texts[3])
+        set_text(updated, texts[4])
+
+    return card, show
+
+
+def token_card() -> tuple[QFrame, Show]:
+    card, layout = new_card("Token totals")
+    total, empty = QLabel(objectName="bigValue"), QLabel(objectName="muted")
+    layout.addWidget(total)
+    layout.addWidget(empty)
+    rows = add_rows(layout, [name for name, _ in HOME_ROWS])
+    updated = add_updated(layout)
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        has_rows = bool(refresh and refresh.by_project)
+        total.setText(compact(refresh.totals[4]) if has_rows else "—")
+        set_text(empty, "" if has_rows else NO_TOKENS)
+        for (_, value), (_, index) in zip(rows, HOME_ROWS):
+            value.setText(compact(refresh.totals[index]) if has_rows else "—")
+        set_text(updated, stamp(refresh.refreshed_at) if refresh and refresh.refreshed_at else "")
+
+    return card, show
+
+
+def top_projects_card() -> tuple[QFrame, Show]:
+    card, layout = new_card("Top projects")
+    empty = QLabel(objectName="muted")
+    layout.addWidget(empty)
+    rows = add_rows(layout, ["", "", ""])
+    for name, _ in rows:
+        # A long name is clipped to the card instead of widening the window; its tooltip shows all of it. The
+        # explicit minimum matters: without it the layout falls back to the label's full text width.
+        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        name.setMinimumWidth(1)
+    updated = add_updated(layout)
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        top = refresh.by_project[:3] if refresh else []
+        set_text(empty, "" if top else NO_TOKENS)
+        for (name, value), project in zip_longest(rows, top):
+            label = project_label(project[0], project[1], short=True) if project else ""
+            set_text(name, label)
+            name.setToolTip(label)
+            set_text(value, compact(project[6]) if project else "")
+        set_text(updated, stamp(refresh.refreshed_at) if refresh and refresh.refreshed_at else "")
+
+    return card, show
+
+
+def new_table(name: str, headers: tuple[str, ...]) -> QTableWidget:
+    table = QTableWidget(0, len(headers), accessibleName=name)
+    table.setHorizontalHeaderLabels(headers)
+    table.verticalHeader().hide()
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    header = table.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+    return table
+
+
+def fill_table(table: QTableWidget, rows: list[tuple[str, list[str]]]) -> None:
+    """Replace the rows, given as (key, cells). Selected rows stay selected by key (a project's archive folder or a
+    day) wherever they move and whatever their text becomes; keys that are gone drop out of the selection. The
+    current cell, where the arrow keys move from, follows its key the same way."""
+    selected = table.selectionModel().selectedRows()
+    keep = {table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole) for index in selected}
+    current = table.currentIndex()
+    current_key = table.item(current.row(), 0).data(Qt.ItemDataRole.UserRole) if current.isValid() else None
+    new_current = QModelIndex()
+    table.clearSelection()
+    table.setRowCount(len(rows))
+    for row, (key, cells) in enumerate(rows):
+        for column, text in enumerate(cells):
+            item = QTableWidgetItem(text)
+            if column:  # numbers line up on the right
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            else:
+                item.setData(Qt.ItemDataRole.UserRole, key)
+            table.setItem(row, column, item)
+        if key in keep:
+            flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+            table.selectionModel().select(table.model().index(row, 0), flags)
+        if key == current_key:
+            new_current = table.model().index(row, current.column())
+    table.selectionModel().setCurrentIndex(new_current, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+
+def new_page() -> tuple[QWidget, QGridLayout]:
     page = QWidget()
     grid = QGridLayout(page)
     grid.setContentsMargins(20, 8, 20, 20)
@@ -78,49 +253,120 @@ def home_page() -> QWidget:
     grid.setColumnStretch(0, 1)
     grid.setColumnStretch(1, 1)
     grid.setRowStretch(1, 1)
-
-    for column, (title, (percent, note)) in enumerate(SAMPLE_USAGE.items()):
-        grid.addWidget(
-            usage_card(title, percent, note, SAMPLE_LIMITS_UPDATED), 0, column
-        )
-
-    tokens, layout = new_card("Token totals")
-    layout.addWidget(QLabel(SAMPLE_TOKEN_TOTAL, objectName="bigValue"))
-    add_rows(layout, SAMPLE_TOKENS)
-    add_updated(layout, SAMPLE_TOKENS_UPDATED)
-    grid.addWidget(tokens, 1, 0)
-
-    projects, layout = new_card("Top projects")
-    add_rows(layout, SAMPLE_PROJECTS)
-    add_updated(layout, SAMPLE_TOKENS_UPDATED)
-    grid.addWidget(projects, 1, 1)
-    return page
+    return page, grid
 
 
-def placeholder_page(name: str) -> QLabel:
-    return QLabel(
-        f"{name} details will appear here.",
-        objectName="muted",
-        alignment=Qt.AlignmentFlag.AlignCenter,
-    )
+def home_page() -> tuple[QWidget, list[Show]]:
+    page, grid = new_page()
+    cards = [
+        limit_card("5-hour usage", "five_hour"),
+        limit_card("Weekly usage", "seven_day"),
+        token_card(),
+        top_projects_card(),
+    ]
+    for index, (card, _) in enumerate(cards):
+        grid.addWidget(card, index // 2, index % 2)
+    return page, [show for _, show in cards]
+
+
+def limits_page() -> tuple[QWidget, list[Show]]:
+    page, grid = new_page()
+    cards = [limit_card("5-hour usage", "five_hour", True), limit_card("Weekly usage", "seven_day", True)]
+    for column, (card, _) in enumerate(cards):
+        grid.addWidget(card, 0, column)
+    return page, [show for _, show in cards]
+
+
+def tokens_page() -> tuple[QWidget, list[Show]]:
+    page, grid = new_page()
+    card, show_card = token_card()
+    table = new_table("Tokens by day", ("Day", *COLUMNS))
+    grid.addWidget(card, 0, 0)
+    grid.addWidget(table, 1, 0, 1, 2)
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        days = list(reversed(refresh.by_day)) if refresh else []  # newest first
+        table.setVisible(bool(days))  # the card above says when there is no data
+        fill_table(table, [(str(day), [str(day), *(f"{n:,}" for n in sums)]) for day, *sums in days])
+
+    return page, [show_card, show]
+
+
+def projects_page() -> tuple[QWidget, list[Show]]:
+    page, grid = new_page()
+    empty = QLabel(objectName="muted")
+    table = new_table("Projects", ("Project", *COLUMNS))
+    grid.addWidget(empty, 0, 0)
+    grid.addWidget(table, 1, 0, 1, 2)
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        projects = refresh.by_project if refresh else []
+        set_text(empty, "" if projects else NO_TOKENS)
+        table.setVisible(bool(projects))
+        rows = [(folder, [project_label(folder, cwd), *(f"{n:,}" for n in sums)]) for folder, cwd, *sums in projects]
+        fill_table(table, rows)
+
+    return page, [show]
 
 
 class MainWindow(QMainWindow):
+    """Puts each refresh on screen. Its slots are queued from the worker's signals, so they run on the UI thread."""
+
+    def __init__(self, banner: QLabel, shows: list[Show]):
+        super().__init__()
+        self._banner = banner
+        self._shows = shows
+        self._last: Refresh | None = None  # the last good refresh, drawn again when one fails
+
     # Pages, cards, and labels ignore clicks, so a click on any of them lands here.
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus()
 
+    @Slot(object)
+    def show_refresh(self, refresh: Refresh) -> None:
+        self._last = refresh
+        self._draw(refresh)
+        failed = refresh.archive_error is not None
+        set_text(self._banner, banner_text(refresh.format_problems, failed, refresh.copy_failures))
 
-def build_main_window() -> QMainWindow:
+    @Slot(str)
+    def show_failure(self, error_type: str) -> None:
+        # The error type is already in the log; the screen gets a safe message only. The last good data is drawn
+        # again, so its numbers and stamps stay while time-based text such as a reset countdown moves on.
+        self._draw(self._last)
+        set_text(self._banner, banner_text(self._last.format_problems if self._last else 0, True))
+
+    def _draw(self, refresh: Refresh | None) -> None:
+        now = datetime.now(UTC)
+        for show in self._shows:
+            show(refresh, now)
+
+
+def build_main_window() -> MainWindow:
     tabs = QTabWidget(documentMode=True)
-    tabs.addTab(home_page(), "Home")
-    for name in ("Limits", "Tokens", "Projects"):
-        tabs.addTab(placeholder_page(name), name)
+    shows = []
+    pages = (("Home", home_page), ("Limits", limits_page), ("Tokens", tokens_page), ("Projects", projects_page))
+    for name, build in pages:
+        page, page_shows = build()
+        tabs.addTab(page, name)
+        shows += page_shows
 
-    window = MainWindow()
+    central = QWidget()
+    layout = QVBoxLayout(central)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    banner = QLabel(objectName="banner", wordWrap=True)
+    layout.addWidget(banner)
+    layout.addWidget(tabs)
+
+    window = MainWindow(banner, shows)
     window.setWindowTitle("usageapp")
-    window.setCentralWidget(tabs)
+    window.setCentralWidget(central)
     window.resize(920, 640)
+    now = datetime.now(UTC)
+    for show in shows:
+        show(None, now)  # the no-data state until the first refresh arrives
+    set_text(banner, "")
     # Start with no tab focused, so the focus outline appears only after Tab is pressed.
     window.setFocus()
     # The tab bar keeps its own clicks, so they never reach MainWindow.

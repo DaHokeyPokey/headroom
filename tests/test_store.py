@@ -37,6 +37,7 @@ class StoreTest(unittest.TestCase):
             ["captured_at", "window", "used_percentage", "resets_at", "last_seen_at", "id"],
         )
         self.assertEqual(self.columns("project"), ["project", "cwd"])
+        self.assertEqual(self.columns("archived_file"), ["path", "mtime_ns", "size", "problems", "rules", "digest"])
 
     def test_same_pair_is_stored_once(self):
         store.add_token_rows(self.con, [row(), row(), row(msg="msg_2", req="req_2")])
@@ -188,6 +189,36 @@ class StoreTest(unittest.TestCase):
 
         self.assertEqual(store.token_totals(self.con)[-1], 10)
         self.assertIsNotNone(store.latest_limit_reading(self.con, "seven_day"))
+
+    def test_clearing_token_rows_keeps_limit_history_and_project_paths(self):
+        # D-049: a rebuild forgets the token rows and read files, which the archive can rebuild, and nothing else.
+        store.add_token_rows(self.con, [row()])
+        store.save_project_cwd(self.con, "D--made-up", "D:\\made\\up")
+        store.add_limit_reading(self.con, T0, "seven_day", 40.0, T0 + timedelta(days=3))
+        store.save_read_file(self.con, "D--made-up/sess-1.jsonl", 1, 2, 0, 2, "made-up digest")
+
+        store.clear_token_rows(self.con)
+
+        self.assertEqual(store.token_totals(self.con)[-1], 0)
+        self.assertEqual(store.read_files(self.con), {})
+        self.assertIsNotNone(store.latest_limit_reading(self.con, "seven_day"))
+        self.assertEqual(self.con.execute("SELECT cwd FROM project").fetchall(), [("D:\\made\\up",)])
+
+    def test_a_read_file_table_from_before_digests_gains_the_column(self):
+        # D-048 databases already have archived_file without digest; their rows read back with no digest.
+        self.con.close()
+        old = duckdb.connect(str(self.path))
+        old.execute("DROP TABLE archived_file")
+        old.execute(
+            "CREATE TABLE archived_file (path VARCHAR PRIMARY KEY, mtime_ns BIGINT NOT NULL, size BIGINT NOT NULL,"
+            " problems BIGINT NOT NULL, rules INTEGER NOT NULL)"
+        )
+        old.execute("INSERT INTO archived_file VALUES ('D--made-up/sess-1.jsonl', 1, 2, 0, 2)")
+        old.close()
+
+        self.con = store.connect(self.path)
+
+        self.assertEqual(store.read_files(self.con), {"D--made-up/sess-1.jsonl": (1, 2, 0, 2, None)})
 
     def test_values_are_parameters_not_sql(self):
         tricky = "x'); DROP TABLE token_usage; --"

@@ -1,0 +1,634 @@
+"""Background refresh tests. Temporary folders and made-up files only, never real sessions."""
+
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Slot
+
+from tests.test_archive import make_dir_link
+from tests.test_limits import GOOD, WRITTEN, status
+from tests.test_sessions import assistant
+from usageapp import worker as worker_module
+from usageapp.__main__ import data_folder_problem, prepare_data_folder, take_lock
+from usageapp.worker import RefreshWorker
+
+# Signals between threads and QLockFile's owner check need an application object.
+APP = QCoreApplication.instance() or QCoreApplication([])
+
+PROJECT = "D--made-up"  # the folder name Claude Code gives D:\made\up, the cwd in the made-up lines
+SECRET = "SECRET-CONTENT"  # conversation text; it must never reach a log or a signal
+
+
+class Catcher(QObject):
+    """Lives on the main thread, so a signal from the worker thread is delivered here through the event loop."""
+
+    def __init__(self, loop: QEventLoop):
+        super().__init__()
+        self.loop = loop
+        self.results = []
+        self.thread_id = None
+
+    @Slot(object)
+    def got(self, result):
+        self.thread_id = threading.get_ident()
+        self.results.append(result)
+        self.loop.quit()
+
+
+class RefreshWorkerTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.source = root / ".claude" / "projects"
+        self.session = self.source / PROJECT / "sess-1.jsonl"
+        self.session.parent.mkdir(parents=True)
+        self.status_path = root / ".claude" / "statusline-last.json"
+        self.archive = root / "app" / "archive"
+        self.worker = RefreshWorker(self.source, self.archive, root / "app" / "usage.duckdb", self.status_path)
+        self.addCleanup(self.worker.stop)  # closes the database before the folder is removed
+        self.results, self.failures = [], []
+        self.worker.refreshed.connect(lambda result: self.results.append(result))
+        self.worker.failed.connect(lambda error: self.failures.append(error))
+
+    def write_session(self, *lines):
+        with open(self.session, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
+
+    def write_status(self):
+        self.status_path.write_text(json.dumps(status()), encoding="utf-8")
+        os.utime(self.status_path, (WRITTEN.timestamp(), WRITTEN.timestamp()))
+
+    def archive_errors(self) -> list[str]:
+        """The error types of refreshes whose archive part failed; their limits were still read (PR #3 review 4)."""
+        return [result.archive_error for result in self.results if result.archive_error]
+
+    def test_one_refresh_archives_reads_stores_and_reads_limits(self):
+        self.write_session(assistant("msg_1", "req_1"), assistant("msg_2", "req_2"))
+        self.write_status()
+
+        self.worker.start()
+
+        self.assertEqual(self.failures, [])
+        [result] = self.results
+        self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())
+        self.assertEqual(result.totals, (20, 40, 60, 80, 200))
+        self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
+        self.assertEqual(result.limits, GOOD)
+        self.assertEqual(result.limit_file_state, "found")
+        self.assertEqual(result.format_problems, 0)
+
+    def test_only_changed_files_are_read_again(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.start()
+
+        with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+            self.worker.run_cycle()
+            self.assertEqual(read.call_count, 0)
+
+            self.write_session(assistant("msg_2", "req_2"), '{"not closed"')
+            self.worker.run_cycle()
+            self.assertEqual(read.call_count, 1)
+
+            self.worker.run_cycle()
+            self.assertEqual(read.call_count, 1)
+
+        self.assertEqual(self.failures, [])
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))
+        self.assertEqual(self.results[-1].format_problems, 1)  # counted once, not once per refresh
+
+    def restart(self) -> tuple[RefreshWorker, list]:
+        """Stop the worker and start a new one on the same folders and database, as an app restart does."""
+        self.worker.stop()
+        again = RefreshWorker(self.source, self.archive, self.archive.parent / "usage.duckdb", self.status_path)
+        self.addCleanup(again.stop)
+        results = []
+        again.refreshed.connect(results.append)
+        return again, results
+
+    def test_a_restart_reads_only_new_or_changed_files(self):
+        # D-048: what was read is kept in the database, so a restart does not read the whole archive again.
+        self.write_session(assistant("msg_1", "req_1"), "not json")
+        self.worker.start()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+            again.start()
+            self.assertEqual(read.call_count, 0)
+            self.write_session(assistant("msg_2", "req_2"))
+            again.run_cycle()
+            self.assertEqual(read.call_count, 1)
+
+        self.assertEqual(results[0].format_problems, 1)  # kept across the restart
+        self.assertEqual(results[-1].totals, (20, 40, 60, 80, 200))
+
+    def test_a_restart_reads_every_file_again_when_the_read_rules_change(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.start()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+                again.start()
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
+
+    def test_a_rewritten_file_rebuilds_the_token_rows(self):
+        # PR #3 review, D-049: a rewrite, unlike an append, can drop responses, and an upsert would keep their rows.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.session.write_bytes(self.session.read_bytes().replace(b"msg_1", b"msg_9").replace(b"req_1", b"req_9"))
+        later = self.session.stat().st_mtime_ns + 1_000_000_000
+        os.utime(self.session, ns=(later, later))  # same size, so only the time shows the change
+        self.worker.run_cycle()
+
+        self.assertEqual(self.failures, [])
+        self.assertEqual(self.results[-1].totals, (10, 20, 30, 40, 100))
+
+    def test_an_appended_file_does_not_rebuild(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))
+
+        real = worker_module.store.clear_token_rows
+        with mock.patch.object(worker_module.store, "clear_token_rows", wraps=real) as clear:
+            self.worker.run_cycle()
+
+        self.assertEqual(clear.call_count, 0)
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))
+
+    def test_a_read_rules_change_rebuilds_the_token_rows(self):
+        # PR #3 review, D-049: new rules can key a response differently; the old row must not stay beside the new one.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.start()
+        again, results = self.restart()
+        real = worker_module.read_token_rows
+
+        def new_rules(archive, path):
+            parsed = real(archive, path)
+            return parsed._replace(rows=[row._replace(request_id="ref-1") for row in parsed.rows])
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            with mock.patch.object(worker_module, "read_token_rows", side_effect=new_rules):
+                again.start()
+
+        self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
+
+    def test_a_database_with_token_rows_and_no_checkpoints_is_rebuilt(self):
+        # PR #3 review 4: a database from before archived_file (D-048) has token rows and no checkpoints, so nothing
+        # marked its rows as stale and the first read added to them: 200 tokens where a clean read gives 100.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.worker.stop()
+        con = worker_module.store.connect(self.archive.parent / "usage.duckdb")
+        con.execute("DELETE FROM archived_file")
+        con.close()
+        self.session.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")  # same path
+        again, results = self.restart()
+
+        again.run_cycle()
+
+        self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
+
+    def test_a_database_with_token_rows_and_no_checkpoints_waits_for_its_archive(self):
+        # PR #3 review 5: with no checkpoints, a moved archive looked empty, so the copy made a new archive holding only
+        # the sessions still in Claude Code, and the rebuild dropped the older rows with no warning.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.worker.stop()
+        con = worker_module.store.connect(self.archive.parent / "usage.duckdb")
+        con.execute("DELETE FROM archived_file")
+        con.close()
+        moved = self.archive.with_name("moved")
+        self.archive.rename(moved)
+        self.session.unlink()  # Claude Code removed the old session and holds a newer one
+        newer = self.session.with_name("sess-2.jsonl")
+        newer.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        again, results = self.restart()
+
+        again.run_cycle()
+        self.assertFalse(self.archive.exists())  # no new archive stands in for the missing one
+        make_dir_link(moved, self.archive)  # a linked archive is refused, so it cannot be read either
+        again.run_cycle()
+        self.archive.unlink()  # removes the link itself, never its target
+        moved.rename(self.archive)
+        again.run_cycle()
+
+        self.assertEqual([result.archive_error for result in results], ["OSError", "OSError", None])
+        self.assertEqual(results[-1].totals[-1], 200)  # the old row from the archive and the newer session
+
+    def rewrite_session(self, old: bytes, new: bytes):
+        """Change the session file in place, keeping its size, as a rewrite would."""
+        self.session.write_bytes(self.session.read_bytes().replace(old, new))
+        later = self.session.stat().st_mtime_ns + 1_000_000_000
+        os.utime(self.session, ns=(later, later))
+
+    def test_a_rebuild_that_fails_partway_leaves_the_database_as_it_was(self):
+        # PR #3 review 2: the clear was committed before the files were read again.
+        self.write_session(assistant("msg_1", "req_1"))
+        other = self.session.with_name("sess-2.jsonl")
+        other.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        self.rewrite_session(b"msg_1", b"msg_9")  # a rewrite, so the next refresh rebuilds
+        real = worker_module.read_token_rows
+
+        def second_file_fails(archive, path):
+            if path.name == "sess-2.jsonl":
+                raise OSError("made-up read failure")
+            return real(archive, path)
+
+        with mock.patch.object(worker_module, "read_token_rows", side_effect=second_file_fails):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
+        self.assertEqual(len(worker_module.store.read_files(self.worker._con)), 2)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_9 and msg_2, not msg_1
+
+    def test_rows_and_their_checkpoint_are_stored_together(self):
+        # PR #3 review 2: rows stored without their checkpoint stayed after the appended text changed.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))
+        with mock.patch.object(worker_module.store, "save_read_file", side_effect=OSError("made-up write failure")):
+            self.worker.run_cycle()
+        self.rewrite_session(b"msg_2", b"msg_3")  # the appended record changes before the retry
+        self.worker.run_cycle()
+
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_1 and msg_3, not msg_2
+
+    def test_an_entry_that_cannot_be_inspected_fails_the_refresh(self):
+        # PR #3 review 2: "cannot tell" counted as a link, so a rebuild silently dropped that project's rows.
+        self.write_session(assistant("msg_1", "req_1"))
+        other = self.source / "D--other" / "sess-2.jsonl"
+        other.parent.mkdir()
+        other.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        self.rewrite_session(b"msg_1", b"msg_9")  # a rewrite in one project triggers a rebuild
+        blocked = self.archive / "D--other"
+        real = Path.lstat
+
+        def lstat(path):
+            if path == blocked:
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat):
+            self.worker.run_cycle()
+
+        self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)  # D--other's rows kept
+        self.assertEqual(self.archive_errors(), ["PermissionError"])
+
+    def test_a_rebuild_with_a_read_file_missing_from_the_scan_fails(self):
+        # PR #3 review 2: the archive never deletes, so a file read before and now missing means the scan is wrong.
+        self.write_session(assistant("msg_1", "req_1"))
+        second = self.session.with_name("sess-2.jsonl")
+        second.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        self.rewrite_session(b"msg_1", b"msg_9")
+        only_one = [self.archive / PROJECT / "sess-1.jsonl"]
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=only_one):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(worker_module.store.token_totals(self.worker._con)[-1], 200)
+
+    def test_any_refresh_with_a_read_file_missing_from_the_scan_fails(self):
+        # PR #3 review 3: with no rebuild, the old totals were published with a new time, as if the archive were whole.
+        self.write_session(assistant("msg_1", "req_1"))
+        second = self.session.with_name("sess-2.jsonl")
+        second.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+        self.worker.run_cycle()
+        only_one = [self.archive / PROJECT / "sess-1.jsonl"]
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=only_one):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(self.results[-1][:4], self.results[0][:4])  # token pages keep the last good data and time
+
+    def test_limits_are_read_when_the_archive_refresh_fails(self):
+        # PR #3 review 4: an archive error stopped the limit cards updating until the archive was whole again.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.worker.run_cycle()
+        self.status_path.write_text(json.dumps(status(five=40)), encoding="utf-8")
+        later = WRITTEN.timestamp() + 60
+        os.utime(self.status_path, (later, later))
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=[]):  # a file read before is missing
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, [])
+        first, second = self.results
+        self.assertEqual(second.archive_error, "OSError")
+        self.assertEqual(second.limits["five_hour"].used_percentage, 40)
+        # The token cards keep the last good totals and their time.
+        self.assertEqual((second.refreshed_at, second.totals), (first.refreshed_at, first.totals))
+
+    def test_a_restart_whose_archive_refresh_fails_still_shows_the_stored_limits(self):
+        # PR #3 review 4: after a restart the limit cards said "No limit data yet" despite a stored reading.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "_archived_files", return_value=[]):
+            again.run_cycle()
+
+        [result] = results
+        self.assertEqual(result.archive_error, "OSError")
+        self.assertEqual(result.limits, GOOD)
+        # No token refresh has succeeded since the start, so the token cards show no data, as before.
+        self.assertIsNone(result.refreshed_at)
+        self.assertEqual(result.by_project, [])
+
+    def test_an_incomplete_copy_is_reported_and_what_was_copied_is_still_read(self):
+        # PR #3 review 4: a refresh after an incomplete copy looked whole, so totals fell behind with no warning.
+        self.write_session(assistant("msg_1", "req_1"))
+        real = worker_module.archive_sessions
+
+        def one_failed(source, archive):
+            copied, _ = real(source, archive)
+            return copied, 1
+
+        with mock.patch.object(worker_module, "archive_sessions", one_failed):
+            self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual(result.copy_failures, 1)
+        self.assertIsNone(result.archive_error)
+        self.assertEqual(result.totals[-1], 100)
+
+    def test_an_incomplete_copy_is_reported_when_the_archive_scan_also_fails(self):
+        # PR #3 review 5: the copy count came back only after the scan and import, so a failed scan lost the copy
+        # warning and the banner showed only the failed refresh.
+        self.write_session(assistant("msg_1", "req_1"))
+        real = worker_module.archive_sessions
+
+        def one_failed(source, archive):
+            copied, _ = real(source, archive)
+            return copied, 1
+
+        with (
+            mock.patch.object(worker_module, "archive_sessions", one_failed),
+            mock.patch.object(worker_module, "_archived_files", side_effect=PermissionError(13, "made-up")),
+        ):
+            self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error), (1, "PermissionError"))
+
+    def test_text_appended_to_a_counted_last_line_without_a_newline_rebuilds(self):
+        # PR #3 review 2: the merged line no longer parses, so the row it held must not stay.
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_1", "req_1")))  # complete but with no newline: still counted (D-038)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].totals[-1], 100)
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_2", "req_2")))  # appended straight after it, with no newline between
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].totals, (0, 0, 0, 0, 0))  # what a clean read of this file gives
+
+    def test_a_checkpoint_saved_before_the_no_newline_rule_is_read_again(self):
+        # PR #3 review 3: rules 2 gave such a file a digest, so text appended straight after it passed as an append.
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_1", "req_1")))  # complete but with no newline: still counted (D-038)
+        self.worker.run_cycle()
+        archived = self.archive / PROJECT / "sess-1.jsonl"
+        rel = f"{PROJECT}/sess-1.jsonl"
+        mtime_ns, size, problems, _, _ = worker_module.store.read_files(self.worker._con)[rel]
+        digest = worker_module._digest(archived, size)
+        worker_module.store.save_read_file(self.worker._con, rel, mtime_ns, size, problems, 2, digest)  # as 6906367
+        again, results = self.restart()
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_2", "req_2")))  # appended straight after it, with no newline between
+
+        again.start()
+
+        self.assertEqual(results[0].totals, (0, 0, 0, 0, 0))  # what a clean read of this file gives
+
+    def test_a_file_changed_while_it_is_read_is_not_checkpointed(self):
+        # PR #3 review 3: the rows came from the old bytes and the digest from the new, so the change passed as an append.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))
+        archived = self.archive / PROJECT / "sess-1.jsonl"
+        real = worker_module.read_token_rows
+
+        def changed_after_reading(archive, path):
+            parsed = real(archive, path)
+            self.session.unlink()  # gone from Claude Code, as after its cleanup, so only the archive holds it
+            archived.write_bytes(archived.read_bytes().replace(b"msg_2", b"msg_8"))  # same size
+            later = archived.stat().st_mtime_ns + 1_000_000_000
+            os.utime(archived, ns=(later, later))
+            return parsed
+
+        with mock.patch.object(worker_module, "read_token_rows", side_effect=changed_after_reading):
+            self.worker.run_cycle()
+        self.worker.run_cycle()
+
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_1 and msg_8, as a clean read gives
+
+    def test_a_failed_setup_is_retried_in_full(self):
+        # PR #3 review: a setup step failing after the database opened must not leave the worker half set up.
+        self.write_session(assistant("msg_1", "req_1"))
+        real = worker_module.LimitTracker
+        calls = []
+
+        def fails_once(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise OSError("made-up setup failure")
+            return real(*args)
+
+        with mock.patch.object(worker_module, "LimitTracker", side_effect=fails_once):
+            self.worker.run_cycle()
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual(len(self.results), 1)
+        self.assertEqual(self.results[0].totals, (10, 20, 30, 40, 100))
+
+    def test_a_folder_that_cannot_be_listed_fails_the_refresh(self):
+        # PR #3 review: os.walk skips such a folder silently, which would report a refresh that missed files.
+        self.assertEqual(list(worker_module._archived_files(self.archive)), [])  # nothing archived yet is not an error
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        blocked = self.archive / PROJECT
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path) == blocked:
+                raise PermissionError(13, "made-up listing failure", str(path))
+            return real(path)
+
+        with mock.patch("os.scandir", side_effect=scandir):
+            self.worker.run_cycle()
+
+        self.assertEqual(self.archive_errors(), ["PermissionError"])
+        self.assertEqual(self.results[-1][:4], self.results[0][:4])  # token pages keep the last good data and time
+
+    def test_an_archive_below_a_linked_app_folder_is_not_read(self):
+        # PR #3 review: the scanner gets the copier's root checks, so it never reads through a linked app folder.
+        real_app = self.archive.parent.parent / "elsewhere"
+        (real_app / "archive" / PROJECT).mkdir(parents=True)
+        (real_app / "archive" / PROJECT / "sess-1.jsonl").write_text(json.dumps(assistant()) + "\n", encoding="utf-8")
+        linked_app = self.archive.parent.parent / "linked-app"
+        make_dir_link(real_app, linked_app)
+
+        self.assertEqual(list(worker_module._archived_files(linked_app / "archive")), [])
+
+    def test_a_failed_refresh_is_logged_and_the_next_one_runs(self):
+        self.write_session(assistant())
+
+        with mock.patch.object(worker_module.store, "add_token_rows", side_effect=RuntimeError(SECRET)):
+            with self.assertLogs("usageapp", level="ERROR") as logs:
+                self.worker.start()
+
+        self.assertEqual(self.archive_errors(), ["RuntimeError"])
+        self.assertIsNone(self.results[0].refreshed_at)  # no token data yet
+        self.assertNotIn(SECRET, "\n".join(logs.output))
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].totals, (10, 20, 30, 40, 100))  # the file was not marked as read
+
+    def test_work_runs_off_the_main_thread_and_arrives_by_signal(self):
+        self.write_session(assistant())
+        thread = QThread()
+        self.worker.moveToThread(thread)
+        thread.started.connect(self.worker.start)
+        loop = QEventLoop()
+        catcher = Catcher(loop)
+        self.worker.refreshed.connect(catcher.got)
+        guard = QTimer()  # a broken test fails instead of hanging
+        guard.setSingleShot(True)
+        guard.timeout.connect(loop.quit)
+        work_threads = []
+        real_archive = worker_module.archive_sessions
+
+        def archive(*args):
+            work_threads.append(threading.get_ident())
+            return real_archive(*args)
+
+        with mock.patch.object(worker_module, "archive_sessions", side_effect=archive):
+            guard.start(10_000)
+            thread.start()
+            loop.exec()
+            guard.stop()
+            QMetaObject.invokeMethod(self.worker, "stop", Qt.ConnectionType.BlockingQueuedConnection)
+            thread.quit()
+            thread.wait()
+
+        main = threading.get_ident()
+        self.assertEqual(len(catcher.results), 1)
+        self.assertEqual(catcher.results[0].totals, (10, 20, 30, 40, 100))
+        self.assertEqual(len(work_threads), 1)
+        self.assertNotEqual(work_threads[0], main)
+        self.assertEqual(catcher.thread_id, main)
+
+    def test_logs_and_results_hold_counts_and_file_names_only(self):
+        self.write_session(assistant(), '{"broken": "' + SECRET)
+
+        with self.assertLogs("usageapp", level="DEBUG") as logs:
+            self.worker.start()
+
+        text = "\n".join(logs.output)
+        self.assertIn("sess-1.jsonl", text)  # the format problem names its file
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn(SECRET, repr(self.results))
+
+
+class DataFolderTest(unittest.TestCase):
+    """PR #3 review: startup checks the app folder before it creates the lock, log, or database in it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_a_plain_folder_is_accepted_even_before_it_exists(self):
+        self.assertIsNone(data_folder_problem(self.root / "usageapp"))
+
+    def test_a_linked_app_folder_or_parent_is_refused(self):
+        (self.root / "real" / "usageapp").mkdir(parents=True)
+        make_dir_link(self.root / "real" / "usageapp", self.root / "usageapp")
+        make_dir_link(self.root / "real", self.root / "linked-parent")
+        for folder in (self.root / "usageapp", self.root / "linked-parent" / "usageapp"):
+            with self.subTest(folder=folder):
+                self.assertIn("is a link", data_folder_problem(folder))
+
+    def test_a_folder_that_cannot_be_inspected_is_a_startup_error_not_a_link(self):
+        # PR #3 review 4: a permission error on a plain folder was reported as a linked data folder.
+        data = self.root / "usageapp"
+        data.mkdir()
+        real = Path.lstat
+        for blocked in (data, self.root):
+            with self.subTest(blocked=blocked):
+
+                def denied(path):
+                    if path == blocked:
+                        raise PermissionError("denied")
+                    return real(path)
+
+                with mock.patch.object(Path, "lstat", denied):
+                    problem = data_folder_problem(data)
+                self.assertIn("cannot write to its data folder", problem)
+                self.assertNotIn("is a link", problem)
+
+    def test_a_file_where_the_app_folder_should_be_is_a_startup_error(self):
+        # PR #3 review 2: creating the folder raised before any window, with no message.
+        (self.root / "usageapp").write_text("made-up file", encoding="utf-8")
+        with self.assertRaises(OSError):
+            prepare_data_folder(self.root / "usageapp")
+
+    def test_a_log_that_cannot_be_opened_is_a_startup_error_and_frees_the_lock(self):
+        data = self.root / "usageapp"
+        (data / "usageapp.log").mkdir(parents=True)  # a folder where the log file should be
+        with self.assertRaises(OSError):
+            prepare_data_folder(data)
+        lock = take_lock(data / "usageapp.lock")
+        self.assertIsNotNone(lock)
+        lock.unlock()
+
+
+class SingleInstanceLockTest(unittest.TestCase):
+    def test_a_second_copy_cannot_take_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usageapp.lock"
+            first = take_lock(path)
+            self.assertIsNotNone(first)
+            # However long the first copy has been open, its lock is not stale.
+            hour_ago = time.time() - 3600
+            os.utime(path, (hour_ago, hour_ago))
+
+            self.assertIsNone(take_lock(path))
+
+            first.unlock()
+            again = take_lock(path)
+            self.assertIsNotNone(again)
+            again.unlock()
+
+    def test_a_lock_that_cannot_be_created_is_not_reported_as_another_copy(self):
+        # PR #3 review: "already running" is only for a lock another copy holds; other failures are errors.
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(OSError):
+                take_lock(Path(tmp) / "missing folder" / "usageapp.lock")
+
+
+if __name__ == "__main__":
+    unittest.main()

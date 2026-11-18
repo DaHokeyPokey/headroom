@@ -1,0 +1,258 @@
+"""The background refresh: archive, read, store, and limit steps on a timer, off the UI thread."""
+
+import hashlib
+import logging
+import os
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import NamedTuple
+
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
+
+from usageapp import store
+from usageapp.archive import archive_sessions
+from usageapp.limits import LimitReading, LimitTracker
+from usageapp.paths import is_link_entry
+from usageapp.sessions import READ_RULES, read_token_rows
+
+log = logging.getLogger(__name__)
+
+REFRESH_MS = 60_000
+
+
+class Refresh(NamedTuple):
+    """One refresh's results for the pages: counts, paths, and readings, never conversation text."""
+
+    refreshed_at: datetime | None  # UTC; the token cards' last-updated time (D-030), None before a good token read
+    totals: tuple[int, int, int, int, int]  # as store.token_totals
+    by_day: list  # as store.tokens_by_day
+    by_project: list  # as store.tokens_by_project
+    limits: dict[str, LimitReading | None]
+    limit_file_state: str  # LimitTracker.file_state
+    format_problems: int  # lines across the archive that failed the format check (D-022)
+    archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
+    copy_failures: int = 0  # Claude Code folders or files that could not be listed or copied, as archive_sessions
+
+
+class RefreshWorker(QObject):
+    """Move it to a QThread and start it from that thread's started signal. Every tick then runs on that one thread,
+    one at a time, so archive runs never overlap (CSC-005)."""
+
+    refreshed = Signal(object)  # a Refresh
+    failed = Signal(str)  # the error type only: an error message could quote file contents
+
+    def __init__(self, source: Path, archive: Path, db_path: Path, status_path: Path, interval_ms: int = REFRESH_MS):
+        super().__init__()
+        self._source = source
+        self._archive = archive
+        self._db_path = db_path
+        self._status_path = status_path
+        self._interval_ms = interval_ms
+        self._timer: QTimer | None = None
+        self._con = None
+        self._limits: LimitTracker | None = None
+        self._seen: dict[Path, tuple[int, int, str | None]] = {}  # archived file -> (modified ns, size, digest)
+        self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
+        self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
+        self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
+        self._tokens: tuple | None = None  # the last good token read: (time, totals, by day, by project)
+
+    @Slot()
+    def start(self) -> None:
+        """Refresh now, then on every tick."""
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.run_cycle)
+        self._timer.start(self._interval_ms)
+        self.run_cycle()
+
+    @Slot()
+    def stop(self) -> None:
+        """Stop the timer and close the database. Call it on the worker's thread, before that thread quits."""
+        if self._timer is not None:
+            self._timer.stop()
+        if self._con is not None:
+            self._con.close()
+            self._con = None
+
+    @Slot()
+    def run_cycle(self) -> None:
+        try:
+            result = self._cycle()
+        except Exception as exc:  # one failed refresh must not stop the next
+            log.error("Refresh failed: %s", type(exc).__name__)
+            self.failed.emit(type(exc).__name__)
+            return
+        self.refreshed.emit(result)
+
+    def _open(self) -> None:
+        """Open the database, limit tracker, and saved file state on the worker's thread. Nothing is kept unless
+        all of it succeeds, so a failure is retried in full on the next tick."""
+        con = store.connect(self._db_path)
+        try:
+            limits = LimitTracker(con, self._status_path)
+            saved = store.read_files(con)
+            # A database from before archived_file (D-048) has rows but no checkpoints to show what the archive held,
+            # so a missing or linked archive would look empty and the rebuild would drop rows (PR #3 review 5).
+            legacy_rows = not saved and any(store.token_totals(con))
+        except Exception:
+            con.close()
+            raise
+        self._con, self._limits, self._legacy_rows = con, limits, legacy_rows
+        # Rules can change how a response is keyed, and an upsert never removes the old row, so files read under
+        # other rules mean the token rows are rebuilt from the archive (D-049), by the first refresh that commits.
+        # So do no checkpoints: a database from before archived_file (D-048) can hold rows the archive no longer
+        # gives. On a new database the rebuild clears an empty table (PR #3 review 4).
+        self._rebuild = not saved or any(rules != READ_RULES for _, _, _, rules, _ in saved.values())
+        # What earlier runs read, so a restart reads only new or changed files (D-048).
+        for rel, (mtime_ns, size, problems, _, digest) in saved.items():
+            self._seen[self._archive / rel] = (mtime_ns, size, digest)
+            self._problems[self._archive / rel] = problems
+
+    def _cycle(self) -> Refresh:
+        if self._con is None:
+            self._open()
+        archive_error, copy_failures = None, 0
+        try:
+            if self._legacy_rows:  # checked before copying, which would make a new archive in place of a missing one
+                _require_archive(self._archive)
+            # Set before the scan, so a failed scan still shows that the copy was incomplete (PR #3 review 5).
+            _, copy_failures = archive_sessions(self._source, self._archive)
+            self._read_archive()
+            con = self._con
+            self._tokens = (
+                datetime.now(UTC), store.token_totals(con), store.tokens_by_day(con), store.tokens_by_project(con)
+            )
+        except Exception as exc:  # limits have their own file, so an archive failure must not stop them (review 4)
+            log.error("Archive refresh failed: %s", type(exc).__name__)
+            archive_error = type(exc).__name__
+        refreshed_at, totals, by_day, by_project = self._tokens or (None, (0, 0, 0, 0, 0), [], [])
+        limits = self._limits.refresh()
+        return Refresh(
+            refreshed_at=refreshed_at,
+            totals=totals,
+            by_day=by_day,
+            by_project=by_project,
+            limits=limits,
+            limit_file_state=self._limits.file_state,
+            format_problems=sum(self._problems.values()),
+            archive_error=archive_error,
+            copy_failures=copy_failures,
+        )
+
+    def _read_archive(self) -> None:
+        """Read new or changed archived files into the database, or raise."""
+        files = [(path, _version(path)) for path in _archived_files(self._archive)]
+        # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
+        # lost it. A rebuild would drop its rows, and any refresh would show the archive as whole, so it fails (D-051).
+        scanned = {path for path, _ in files}
+        missing = sum(path not in scanned for path in self._seen)
+        if missing:
+            log.warning("Refresh stopped: %d archived file(s) read before are missing from the scan", missing)
+            raise OSError("archived files missing from the scan")
+        changed = [(path, version) for path, version in files if self._seen.get(path, (None, None))[:2] != version]
+        # An upsert adds or replaces rows but never removes one, so a file rewritten rather than appended to could
+        # leave rows for responses it no longer holds. Files can share a response's rows, so all are rebuilt (D-049).
+        rewritten = any(
+            path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed
+        )
+        if self._rebuild:
+            log.warning("Files were read under other rules or none are recorded, so token rows are rebuilt")
+        elif rewritten:
+            log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
+        rebuild = self._rebuild or rewritten
+        if rebuild:
+            changed = files
+        seen, problems = ({}, {}) if rebuild else (dict(self._seen), dict(self._problems))
+        # One transaction for the clear and every file's rows and checkpoint, so a failure leaves the database and
+        # this cache as they were, and the next refresh starts from the same point (D-050).
+        self._con.begin()
+        try:
+            if rebuild:
+                store.clear_token_rows(self._con)
+            for path, version in changed:
+                parsed = read_token_rows(self._archive, path)
+                store.add_token_rows(self._con, parsed.rows)
+                rel = path.relative_to(self._archive)
+                store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
+                # A row from a last line with no newline vanishes if text is appended without one, so such a file
+                # gets no digest and its next change rebuilds (D-050). Cut-off last lines give no row and are fine.
+                digest = None if parsed.open_row else _digest(path, version[1])
+                # Its rows, digest, and append check each opened the file, so a change since the scan means they may
+                # describe different bytes. Nothing is saved, and the next refresh reads it again (D-051).
+                # shortcut: a rewrite keeping both size and modified time is not seen, as by every check here.
+                if _version(path) != version:
+                    log.warning("%s changed while it was read, so the refresh is tried again", rel.as_posix())
+                    raise OSError("an archived file changed while it was read")
+                store.save_read_file(self._con, rel.as_posix(), *version, parsed.problems, READ_RULES, digest)
+                seen[path] = (*version, digest)
+                problems[path] = parsed.problems
+            self._con.commit()
+        except Exception:
+            self._con.rollback()
+            raise
+        self._seen, self._problems, self._rebuild, self._legacy_rows = seen, problems, False, False
+        log.info("Read %d archived session file(s)", len(changed))
+
+
+def _version(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return st.st_mtime_ns, st.st_size
+
+
+def _appended(path: Path, version: tuple[int, int], seen: tuple[int, int, str | None]) -> bool:
+    """True when the file still starts with exactly the bytes read before: an append, not a rewrite. A file read
+    before digests were kept (D-048) cannot be checked, so its first change counts as a rewrite."""
+    _, old_size, digest = seen
+    return digest is not None and version[1] >= old_size and _digest(path, old_size) == digest
+
+
+def _digest(path: Path, size: int) -> str:
+    """SHA-256 of the file's first size bytes."""
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        while size > 0 and (chunk := f.read(min(size, 1 << 20))):
+            sha.update(chunk)
+            size -= len(chunk)
+    return sha.hexdigest()
+
+
+def _archived_files(archive: Path) -> Iterator[Path]:
+    """Every archived *.jsonl file, without following links, as the archive itself does (D-033). Only confirmed
+    links are skipped: a folder or entry that cannot be listed or inspected fails the refresh, so neither a refresh
+    nor a rebuild quietly misses files (D-050)."""
+    # The copier's root rule: never through a linked archive or app folder.
+    try:
+        if _confirmed_link(archive.parent) or _confirmed_link(archive):
+            return
+    except FileNotFoundError:  # not created until the first copy
+        return
+    for dirpath, dirnames, filenames in os.walk(archive, onerror=_raise):
+        here = Path(dirpath)
+        # os.walk follows junctions on Windows, so linked folders are pruned here.
+        dirnames[:] = [d for d in dirnames if not _confirmed_link(here / d)]
+        for name in filenames:
+            path = here / name
+            if name.endswith(".jsonl") and not _confirmed_link(path):
+                yield path
+
+
+def _confirmed_link(path: Path) -> bool:
+    """A symlink, junction, or other reparse point. Unlike paths.is_link, an entry that cannot be inspected raises
+    instead of counting as a link."""
+    return is_link_entry(path.lstat())
+
+
+def _require_archive(archive: Path) -> None:
+    """Raise unless the app and archive folders are there and are not links, so a scan sees what was archived."""
+    try:
+        present = all(not _confirmed_link(folder) and folder.is_dir() for folder in (archive.parent, archive))
+    except FileNotFoundError:
+        present = False
+    if not present:
+        log.warning("Token rows are kept until the archive folder is back")
+        raise OSError("the archive folder is missing or is a link")
+
+
+def _raise(exc: OSError) -> None:
+    raise exc

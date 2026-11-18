@@ -1,0 +1,280 @@
+"""Page tests. Made-up readings and counts only, never real data."""
+
+import os
+import unittest
+from datetime import UTC, date, datetime, timedelta
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
+
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QTableWidget
+
+from usageapp import window as window_module
+from usageapp.limits import LimitReading
+from usageapp.window import (
+    NO_LIMITS,
+    NO_TOKENS,
+    banner_text,
+    build_main_window,
+    compact,
+    limit_view,
+    project_label,
+    stamp,
+)
+from usageapp.worker import Refresh
+
+APP = QApplication.instance() or QApplication([])
+
+FAILED = "The last refresh failed. Trying again in a minute."
+COPY_FAILED = (
+    "Some session files could not be copied from Claude Code, so token totals may be behind. "
+    "Details are in usageapp.log."
+)
+NOT_FOUND = "statusline-last.json not found"
+CANT_READ = "statusline-last.json can't be read"
+
+
+def local(*args) -> datetime:
+    """A local wall-clock time, so the expected text does not depend on the machine's time zone."""
+    return datetime(*args).astimezone()
+
+
+REFRESH = Refresh(
+    refreshed_at=local(2026, 11, 13, 14, 35),
+    totals=(1_200_000, 384_000, 2_200_000, 18_600_000, 22_384_000),
+    by_day=[(date(2026, 11, 12), 1, 2, 3, 4, 10), (date(2026, 11, 13), 5, 6, 7, 8, 26)],
+    by_project=[
+        ("D--made-up", "D:\\made\\up", 1_000_000, 0, 0, 0, 1_000_000),
+        ("D--other", None, 5, 0, 0, 0, 5),
+    ],
+    limits={"five_hour": None, "seven_day": None},
+    limit_file_state="missing",
+    format_problems=2,
+)
+
+
+def reading(resets_at: datetime, percent: float = 62.4) -> LimitReading:
+    return LimitReading(updated_at=local(2026, 11, 13, 11, 58), used_percentage=percent, resets_at=resets_at)
+
+
+class FormatTest(unittest.TestCase):
+    def test_compact_numbers(self):
+        cases = {
+            0: "0",
+            950: "950",
+            1_000: "1K",
+            384_000: "384K",
+            999_499: "999K",
+            999_500: "1.0M",  # never "1000K"
+            1_234_567: "1.2M",
+            22_384_000: "22.4M",
+            999_949_999: "999.9M",
+            999_950_000: "1.0B",  # never "1000.0M"
+        }
+        for count, text in cases.items():
+            with self.subTest(count=count):
+                self.assertEqual(compact(count), text)
+
+    def test_stamp_is_local_24_hour_time(self):
+        self.assertEqual(stamp(local(2026, 11, 13, 21, 5)), "Last Updated: 21:05 (2026-11-13)")
+        self.assertEqual(stamp(local(2026, 11, 13, 9, 7).astimezone(UTC)), "Last Updated: 09:07 (2026-11-13)")
+
+    def test_banner(self):
+        lines = "1 session line failed the format check. File names are in usageapp.log."
+        self.assertEqual(banner_text(0, False), "")
+        self.assertEqual(banner_text(1, False), lines)
+        self.assertEqual(banner_text(0, True), FAILED)
+        self.assertEqual(
+            banner_text(12, True),
+            f"12 session lines failed the format check. File names are in usageapp.log.\n{FAILED}",
+        )
+        self.assertEqual(banner_text(0, False, 3), COPY_FAILED)  # PR #3 review 4
+
+    def test_project_labels(self):
+        self.assertEqual(project_label("D--made-up", "D:\\made\\up"), "D:\\made\\up")
+        self.assertEqual(project_label("D--made-up", "D:\\made\\up", short=True), "up")
+        self.assertEqual(project_label("D--made-up", None), "D--made-up")
+        self.assertEqual(project_label("D--made-up", None, short=True), "D--made-up")
+
+
+class LimitViewTest(unittest.TestCase):
+    """limit_view returns (value, bar percent, note, status-file line, stamp) for one limit card."""
+
+    def test_no_reading_yet(self):
+        now = local(2026, 11, 13, 12, 0)
+        self.assertEqual(limit_view("five_hour", None, "found", now), ("\u2014", 0, NO_LIMITS, "", ""))
+        self.assertEqual(limit_view("five_hour", None, "missing", now)[2:4], (NO_LIMITS, NOT_FOUND))
+
+    def test_five_hour_counts_down(self):
+        resets = local(2026, 11, 13, 16, 55)
+        view = limit_view("five_hour", reading(resets), "found", resets - timedelta(hours=2, minutes=14, seconds=30))
+        self.assertEqual(view, ("62%", 62, "Resets in 2h 14m", "", "Last Updated: 11:58 (2026-11-13)"))
+
+    def test_weekly_shows_day_and_time(self):
+        resets = local(2026, 11, 16, 9, 0)  # a Monday
+        view = limit_view("seven_day", reading(resets), "found", resets - timedelta(days=2))
+        self.assertEqual(view[2], "Resets Mon 09:00")
+
+    def test_limits_page_shows_time_date_and_wait(self):
+        resets = local(2026, 11, 16, 16, 55)
+        week = limit_view("seven_day", reading(resets), "found", resets - timedelta(days=3, hours=4, minutes=5), True)
+        self.assertEqual(week[2], "Resets 16:55 (2026-11-16), in 3d 4h")
+        five = limit_view("five_hour", reading(resets), "found", resets - timedelta(hours=2, minutes=14), True)
+        self.assertEqual(five[2], "Resets 16:55 (2026-11-16), in 2h 14m")
+
+    def test_passed_reset_keeps_the_last_reading(self):
+        resets = local(2026, 11, 13, 16, 55)
+        for now in (resets, resets + timedelta(hours=3)):
+            with self.subTest(now=now):
+                view = limit_view("five_hour", reading(resets), "found", now)
+                self.assertEqual(view[:3], ("62%", 62, "Reset at 16:55, no reading since"))
+                self.assertEqual(view[4], "Last Updated: 11:58 (2026-11-13)")
+
+    def test_status_file_line(self):
+        resets = local(2026, 11, 13, 16, 55)
+        lines = {"found": "", "missing": NOT_FOUND, "refused": CANT_READ, "unreadable": CANT_READ}
+        for state, line in lines.items():
+            with self.subTest(state=state):
+                view = limit_view("five_hour", reading(resets), state, resets - timedelta(hours=1))
+                self.assertEqual(view[0], "62%")  # the last value stays
+                self.assertEqual(view[3], line)
+
+
+@unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
+class MainWindowTest(unittest.TestCase):
+    def setUp(self):
+        self.window = build_main_window()
+        self.addCleanup(self.window.deleteLater)
+
+    def texts(self) -> set[str]:
+        return {label.text() for label in self.window.findChildren(QLabel) if label.text()}
+
+    def test_starts_with_no_data(self):
+        texts = self.texts()
+        self.assertIn(NO_TOKENS, texts)
+        self.assertIn(NO_LIMITS, texts)
+        self.assertNotIn("22.4M", texts)  # no sample numbers left
+
+    def tables(self) -> dict[str, QTableWidget]:
+        return {table.accessibleName(): table for table in self.window.findChildren(QTableWidget)}
+
+    def test_a_refresh_fills_every_page(self):
+        self.window.show_refresh(REFRESH)
+        texts = self.texts()
+        # Input, output, cache read, and cache write, from store order (input, output, cache write, cache read).
+        for text in ("22.4M", "1.2M", "384K", "18.6M", "2.2M", "Last Updated: 14:35 (2026-11-13)", "up", NOT_FOUND):
+            self.assertIn(text, texts)
+        self.assertNotIn(NO_TOKENS, texts)
+        self.assertIn(banner_text(2, False), texts)
+
+        tables = self.tables()
+        days = tables["Tokens by day"]
+        self.assertEqual([days.item(0, column).text() for column in range(6)], ["2026-11-13", "5", "6", "7", "8", "26"])
+        projects = tables["Projects"]
+        self.assertEqual(projects.rowCount(), 2)
+        self.assertEqual(projects.item(0, 0).text(), "D:\\made\\up")
+        self.assertEqual(projects.item(0, 5).text(), "1,000,000")
+        self.assertEqual(projects.item(1, 0).text(), "D--other")
+
+        self.window.show_failure("OSError")
+        self.assertIn(banner_text(2, True), self.texts())
+        self.assertIn("22.4M", self.texts())  # the last data stays
+
+    def test_a_long_project_name_does_not_widen_the_window(self):
+        # PR #3 review: a valid 133-character folder name grew the window past 2,000 pixels. Measured on the card
+        # that holds the name: offscreen, the window's own minimum is set by other pages and their fonts.
+        card = next(frame for frame in self.window.findChildren(QFrame) if frame.accessibleName() == "Top projects")
+        self.window.show()
+        self.addCleanup(self.window.close)
+        self.window.show_refresh(REFRESH)
+        APP.processEvents()
+        usual = card.minimumSizeHint().width()
+        name = "D--" + "x" * 130
+        self.window.show_refresh(REFRESH._replace(by_project=[(name, None, 1, 0, 0, 0, 1)]))
+        APP.processEvents()
+
+        self.assertEqual(card.minimumSizeHint().width(), usual)
+        self.assertIn(name, {label.toolTip() for label in self.window.findChildren(QLabel)})
+
+    def test_a_refresh_keeps_the_selected_project_selected(self):
+        # PR #3 review: the selection followed the row number, so a reordering refresh moved it to another project.
+        a, b = ("D--a", None, 5, 0, 0, 0, 5), ("D--b", None, 1, 0, 0, 0, 1)
+        self.window.show_refresh(REFRESH._replace(by_project=[a, b]))
+        projects = self.tables()["Projects"]
+        projects.selectRow(0)
+
+        self.window.show_refresh(REFRESH._replace(by_project=[("D--b", None, 9, 0, 0, 0, 9), a]))
+        self.assertEqual({projects.item(item.row(), 0).text() for item in projects.selectedItems()}, {"D--a"})
+
+        self.window.show_refresh(REFRESH._replace(by_project=[b]))  # gone: nothing is selected in its place
+        self.assertEqual(projects.selectedItems(), [])
+
+    def test_the_selection_follows_the_project_not_its_text_and_keeps_every_row(self):
+        # PR #3 review 2: a project whose cwd was found lost its selection, and only the first selected row stayed.
+        a, b = ("D--a", None, 5, 0, 0, 0, 5), ("D--b", None, 1, 0, 0, 0, 1)
+        self.window.show_refresh(REFRESH._replace(by_project=[a, b]))
+        projects = self.tables()["Projects"]
+        projects.selectAll()
+
+        self.window.show_refresh(REFRESH._replace(by_project=[("D--a", "D:\\a", 5, 0, 0, 0, 5), b]))  # cwd found
+
+        rows = sorted(index.row() for index in projects.selectionModel().selectedRows())
+        self.assertEqual([projects.item(row, 0).text() for row in rows], ["D:\\a", "D--b"])
+
+    def test_the_current_cell_follows_its_project(self):
+        # PR #3 review 3: the current cell kept its row number, so the arrow keys moved on from another project.
+        a, b, c = (("D--" + name, None, 1, 0, 0, 0, 1) for name in "abc")
+        self.window.show_refresh(REFRESH._replace(by_project=[a, b, c]))
+        projects = self.tables()["Projects"]
+        projects.setCurrentCell(0, 2)
+
+        self.window.show_refresh(REFRESH._replace(by_project=[b, c, a]))
+        self.assertEqual((projects.currentRow(), projects.currentColumn()), (2, 2))
+        self.assertEqual([index.row() for index in projects.selectionModel().selectedRows()], [2])
+
+        self.window.show_refresh(REFRESH._replace(by_project=[b, c]))  # gone: no other project takes its place
+        self.assertEqual(projects.currentRow(), -1)
+
+    def test_a_failed_refresh_still_moves_the_reset_text_on(self):
+        # PR #3 review: after a failure the countdown froze until the next good refresh.
+        resets = local(2026, 11, 13, 16, 55)
+        limits = {"five_hour": reading(resets), "seven_day": None}
+
+        class Clock(datetime):
+            current = resets - timedelta(minutes=5)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        with mock.patch.object(window_module, "datetime", Clock):
+            self.window.show_refresh(REFRESH._replace(limits=limits))
+            self.assertIn("Resets in 0h 5m", self.texts())
+            Clock.current = resets + timedelta(minutes=1)
+            self.window.show_failure("OSError")
+
+        texts = self.texts()
+        self.assertIn("Reset at 16:55, no reading since", texts)
+        self.assertIn("62%", texts)  # the reading and its stamp stay
+        self.assertIn("Last Updated: 11:58 (2026-11-13)", texts)
+        self.assertIn(banner_text(2, True), texts)
+
+    def test_an_archive_failure_shows_new_limits_under_the_failure_banner(self):
+        # PR #3 review 4: limits have their own file, so an archive failure still brings their new readings.
+        limits = {"five_hour": reading(local(2026, 11, 13, 16, 55), 40), "seven_day": None}
+        no_tokens_yet = REFRESH._replace(refreshed_at=None, by_project=[], limits=limits, archive_error="OSError")
+
+        self.window.show_refresh(no_tokens_yet)
+
+        texts = self.texts()
+        self.assertIn("40%", texts)
+        self.assertIn(NO_TOKENS, texts)
+        self.assertNotIn("Last Updated: 14:35 (2026-11-13)", texts)  # no token time without a good token refresh
+        self.assertIn(banner_text(2, True), texts)
+
+    def test_an_incomplete_copy_is_shown_in_the_banner(self):
+        # PR #3 review 4: the pages showed a fresh time with no sign that some files were not copied.
+        self.window.show_refresh(REFRESH._replace(copy_failures=1))
+
+        self.assertIn(banner_text(2, False, 1), self.texts())
+        self.assertIn(COPY_FAILED, banner_text(2, False, 1))
