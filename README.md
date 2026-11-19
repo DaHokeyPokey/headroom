@@ -19,6 +19,14 @@ uv sync
 uv run python -m usageapp
 ```
 
+## Build the .exe
+
+```text
+uv run --with pyinstaller==6.22.3 pyinstaller --noconfirm --onefile --windowed --name usageapp --paths src --add-data "src/usageapp/style.qss;." src/usageapp/__main__.py
+```
+
+This writes `dist\usageapp.exe`, a single file that runs without Python or uv installed. PyInstaller is downloaded only for the build and is not a project dependency. The .exe is not signed, so Windows SmartScreen warns before the first start. It unpacks itself to a temporary folder on every start, so it opens a few seconds slower than `uv run`.
+
 ## Project layout
 
 - `src/usageapp/window.py`: main window, the four pages, and how numbers, times, and empty states are shown
