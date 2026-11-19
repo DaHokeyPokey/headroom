@@ -4,13 +4,12 @@ A personal Windows desktop app for tracking Claude usage. It shows 5-hour and we
 
 ## Status
 
-Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its token totals match a separate count.
+Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its token totals match a separate count. Version 0.1.0 is on the repo's Releases page as a single `usageapp.exe`.
 
 ## Requirements
 
 - Windows
-- Python 3.13
-- [uv](https://docs.astral.sh/uv/)
+- To run from source or build the .exe: Python 3.13 and [uv](https://docs.astral.sh/uv/)
 
 ## Setup and run
 
