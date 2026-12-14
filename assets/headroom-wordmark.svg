@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 256" width="760" height="256">
+  <title>Headroom</title>
+  <g transform="translate(0 0)">
+    <rect width="256" height="256" rx="56" fill="#14161c"/>
+    <g fill="none" stroke-linecap="round" stroke-width="20" transform="rotate(135 128 136)">
+      <circle cx="128" cy="136" r="84" stroke="#2a2e38" stroke-dasharray="395.84 1000"/>
+      <circle cx="128" cy="136" r="84" stroke="#7c8cff" stroke-dasharray="217.7 1000"/>
+      <circle cx="128" cy="136" r="52" stroke="#2a2e38" stroke-dasharray="245.04 1000"/>
+      <circle cx="128" cy="136" r="52" stroke="#ffb547" stroke-dasharray="196.0 1000"/>
+    </g>
+    <circle cx="128" cy="136" r="9" fill="#e8eaf0"/>
+  </g>
+  <text x="296" y="158" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-weight="700" font-size="88" letter-spacing="-2.5" fill="#8b93a7">head<tspan fill="#7c8cff">room</tspan></text>
+  <text x="300" y="200" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-weight="500" font-size="22" letter-spacing="3" fill="#8b93a7">5-HOUR · WEEKLY · EVERY AGENT</text>
+</svg>

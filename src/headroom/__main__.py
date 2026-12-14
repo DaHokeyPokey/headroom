@@ -1,16 +1,22 @@
+import contextlib
+import ctypes
 import logging
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QMetaObject, Qt, QThread
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from usageapp.paths import app_data_dir, archive_dir, claude_projects_dir, is_link_entry
-from usageapp.window import build_main_window
-from usageapp.worker import RefreshWorker
+from headroom.paths import app_data_dir, archive_dir, claude_projects_dir, is_link_entry
+from headroom.window import build_main_window
+from headroom.worker import RefreshWorker
 
-DATA_FOLDER_ERROR = "usageapp did not start: it cannot write to its data folder."
+DATA_FOLDER_ERROR = "Headroom did not start: it cannot write to its data folder."
+OLD_APP_RUNNING = "Close usageapp before starting Headroom."
+
+log = logging.getLogger(__name__)
 
 
 def data_folder_problem(data: Path) -> str | None:
@@ -24,7 +30,7 @@ def data_folder_problem(data: Path) -> str | None:
         except OSError:  # is_link counts this as a link, but it is an I/O problem (PR #3 review 4)
             return DATA_FOLDER_ERROR
         if is_link_entry(entry):
-            return f"usageapp did not start: its data folder ({data}) or the folder above it is a link."
+            return f"Headroom did not start: its data folder ({data}) or the folder above it is a link."
     return None
 
 
@@ -33,13 +39,43 @@ def take_lock(path: Path) -> QLockFile | None:
     lock cannot be created at all, so that is never reported as another copy."""
     lock = QLockFile(str(path))
     # Never stale by age, however long the app stays open; a crashed copy's lock is still taken over by its
-    # process ID. shortcut: if a crashed copy's ID is reused by another python.exe, delete usageapp.lock by hand.
+    # process ID. shortcut: if a crashed copy's ID is reused by another python.exe, delete headroom.lock by hand.
     lock.setStaleLockTime(0)
     if lock.tryLock(0):
         return lock
     if lock.error() == QLockFile.LockError.LockFailedError:
         return None
     raise OSError(f"could not create {path.name}: {lock.error().name}")
+
+
+def move_old_data(old: Path, new: Path) -> str | None:
+    """Move v0.1.0's app folder (usageapp) to the new name on the first start, before the lock is taken (D-063).
+    Why the app must not start, or None. The move is one rename on the same volume, so nothing is copied or
+    deleted, and a failed rename leaves both folders as they were. A linked old folder is never touched."""
+    problem = data_folder_problem(old)
+    if problem or not old.exists() or new.exists():
+        return problem  # with both folders there, log_old_folder_left notes it once the log is open
+    try:
+        lock = take_lock(old / "usageapp.lock")
+        if lock is None:
+            return OLD_APP_RUNNING
+        lock.unlock()  # this also removes usageapp.lock, which no running copy holds
+        old.rename(new)
+    except OSError:
+        return (
+            f"Headroom did not start: it could not move its data from {old} to {new}. "
+            "Close any program that is using that folder, then start Headroom again."
+        )
+    for suffix in ("", ".1"):  # the log and its rotated copy
+        with contextlib.suppress(OSError):  # the data has moved; a log left under its old name does no harm
+            (new / f"usageapp.log{suffix}").rename(new / f"headroom.log{suffix}")
+    return None
+
+
+def log_old_folder_left(old: Path, new: Path) -> None:
+    """Called once the log is open: v0.1.0's folder is still there only when move_old_data found both folders."""
+    if old.exists():
+        log.warning("Using %s and leaving %s as it is, because both folders exist", new, old)
 
 
 def setup_logging(path: Path) -> None:
@@ -54,10 +90,10 @@ def prepare_data_folder(data: Path) -> QLockFile | None:
     holds the lock. Raises OSError when any step fails, after releasing a lock it took."""
     data.mkdir(parents=True, exist_ok=True)
     # Taken before any archive or database work, so a second copy never touches them (CSC-008).
-    lock = take_lock(data / "usageapp.lock")
+    lock = take_lock(data / "headroom.lock")
     if lock is not None:
         try:
-            setup_logging(data / "usageapp.log")
+            setup_logging(data / "headroom.log")
         except OSError:
             lock.unlock()
             raise
@@ -65,21 +101,26 @@ def prepare_data_folder(data: Path) -> QLockFile | None:
 
 
 def main() -> int:
+    # Before any window, so the taskbar groups the app under its own icon, not Python's.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Headroom")
     app = QApplication(sys.argv)
     # Startup file steps run before the event loop starts, like reading style.qss below (D-029).
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("headroom.ico"))))
     data = app_data_dir()
-    problem = data_folder_problem(data)
+    old = data.with_name("usageapp")  # v0.1.0's app folder
+    problem = data_folder_problem(data) or move_old_data(old, data)
     if problem:
-        QMessageBox.warning(None, "usageapp", problem)
+        QMessageBox.warning(None, "Headroom", problem)
         return 1
     try:
         lock = prepare_data_folder(data)
     except OSError:
-        QMessageBox.warning(None, "usageapp", DATA_FOLDER_ERROR)
+        QMessageBox.warning(None, "Headroom", DATA_FOLDER_ERROR)
         return 1
     if lock is None:
-        QMessageBox.information(None, "usageapp", "usageapp is already running.")
+        QMessageBox.information(None, "Headroom", "Headroom is already running.")
         return 1
+    log_old_folder_left(old, data)
     # Owner-approved exception to the off-UI-thread rule: read once, before the event loop starts.
     app.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
     window = build_main_window()

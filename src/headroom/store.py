@@ -9,7 +9,7 @@ from pathlib import Path
 
 import duckdb
 
-from usageapp.sessions import TokenRow, project_folder_name
+from headroom.sessions import TokenRow, project_folder_name
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS token_usage (

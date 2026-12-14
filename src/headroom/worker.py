@@ -10,11 +10,11 @@ from typing import NamedTuple
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
-from usageapp import store
-from usageapp.archive import archive_sessions
-from usageapp.limits import LimitReading, LimitTracker
-from usageapp.paths import is_link_entry
-from usageapp.sessions import READ_RULES, read_token_rows
+from headroom import store
+from headroom.archive import archive_sessions
+from headroom.limits import LimitReading, LimitTracker
+from headroom.paths import is_link_entry
+from headroom.sessions import READ_RULES, read_token_rows
 
 log = logging.getLogger(__name__)
 

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import duckdb
 
-from usageapp import store
-from usageapp.sessions import TokenRow
+from headroom import store
+from headroom.sessions import TokenRow
 
 
 def row(msg="msg_1", req="req_1", project="D--made-up", ts="2026-11-11T10:00:00.000Z", tokens=(1, 2, 3, 4)):

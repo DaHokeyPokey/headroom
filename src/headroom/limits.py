@@ -12,8 +12,8 @@ from typing import NamedTuple
 
 import duckdb
 
-from usageapp import store
-from usageapp.paths import is_link_entry
+from headroom import store
+from headroom.paths import is_link_entry
 
 WINDOWS = ("five_hour", "seven_day")
 

@@ -1,7 +1,7 @@
 [project]
-name = "usageapp"
+name = "headroom"
 version = "0.1.0"
-description = "Personal Windows desktop app showing Claude usage limits and Claude Code token counts."
+description = "Headroom: a personal Windows desktop app that shows Claude 5-hour and weekly limit usage and Claude Code token counts."
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "duckdb>=2.0.0",

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from usageapp import archive
+from headroom import archive
 
 LINE = '{"type": "made-up"}\n'
 
@@ -106,8 +106,8 @@ class ArchiveSessionsTest(unittest.TestCase):
         self.assertCountEqual(
             logs.output,
             [
-                "WARNING:usageapp.archive:Could not archive new.jsonl: OSError",
-                "WARNING:usageapp.archive:Could not archive s.jsonl: OSError",
+                "WARNING:headroom.archive:Could not archive new.jsonl: OSError",
+                "WARNING:headroom.archive:Could not archive s.jsonl: OSError",
             ],
         )
         self.assertEqual(self.archived("p/s.jsonl"), LINE)
@@ -128,7 +128,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         ):
             self.assertEqual(self.run_archive(), 0)
 
-        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Kept the longer archived copy of s.jsonl"])
+        self.assertEqual(logs.output, ["WARNING:headroom.archive:Kept the longer archived copy of s.jsonl"])
         self.assertEqual(self.archived("p/s.jsonl"), LINE * 2)
         self.assertEqual([p.name for p in (self.archive / "p").iterdir()], ["s.jsonl"])
 
@@ -169,7 +169,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         with mock.patch.object(Path, "lstat", denied), self.assertLogs(archive.log, "WARNING") as logs:
             self.assertEqual(self.run_archive(), 0)
 
-        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not archive s.jsonl: PermissionError"])
+        self.assertEqual(logs.output, ["WARNING:headroom.archive:Could not archive s.jsonl: PermissionError"])
         self.assertEqual(self.archived("p/s.jsonl"), LINE)
 
     def test_archive_runs_one_at_a_time(self):
@@ -233,7 +233,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         with self.assertLogs(archive.log, "WARNING") as logs:
             self.assertEqual(self.run_archive(), 0)
 
-        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Kept the longer archived copy of s.jsonl"])
+        self.assertEqual(logs.output, ["WARNING:headroom.archive:Kept the longer archived copy of s.jsonl"])
         self.assertEqual(self.archived("p/s.jsonl"), LINE * 2)
 
     def test_unreadable_folder_is_logged(self):
@@ -241,7 +241,7 @@ class ArchiveSessionsTest(unittest.TestCase):
             # No projects folder yet means nothing to copy, not an incomplete copy.
             self.assertEqual(archive.archive_sessions(self.root / "missing", self.archive), (0, 0))
 
-        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not list missing: FileNotFoundError"])
+        self.assertEqual(logs.output, ["WARNING:headroom.archive:Could not list missing: FileNotFoundError"])
 
     def test_files_that_cannot_be_copied_are_counted_and_the_rest_are_copied(self):
         # PR #3 review 4: the worker could not tell a copy was incomplete, so totals fell behind with no warning.
@@ -335,7 +335,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         with self.assertLogs(archive.log, "WARNING") as logs:
             self.assertEqual(archive.archive_sessions(linked, self.archive), (0, 1))
 
-        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Archive skipped: linked-projects is a link"])
+        self.assertEqual(logs.output, ["WARNING:headroom.archive:Archive skipped: linked-projects is a link"])
         self.assertFalse(self.archive.exists())
 
     def test_linked_claude_folder_is_refused(self):
@@ -371,7 +371,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         with self.assertLogs(archive.log, "WARNING") as logs:
             self.assertEqual(archive.archive_sessions(self.source, self.archive), (1, 1))
 
-        self.assertIn("WARNING:usageapp.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
+        self.assertIn("WARNING:headroom.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.archived("q/t.jsonl"), LINE)
 
@@ -414,7 +414,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         with self.assertLogs(archive.log, "WARNING") as logs:
             self.assertEqual(self.run_archive(), 0)
 
-        self.assertIn("WARNING:usageapp.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
+        self.assertIn("WARNING:headroom.archive:Could not archive s.jsonl: an archive folder is a link", logs.output)
 
     def test_linked_final_entry_is_replaced_by_the_real_copy(self):
         src = self.write("p/s.jsonl")
@@ -440,7 +440,7 @@ class ArchiveSessionsTest(unittest.TestCase):
         with self.assertLogs(archive.log, "WARNING") as logs:
             self.assertEqual(archive.archive_sessions(self.source, self.archive), (0, 1))
 
-        self.assertEqual(logs.output, ["WARNING:usageapp.archive:Could not archive s.jsonl: the archived entry is not a file"])
+        self.assertEqual(logs.output, ["WARNING:headroom.archive:Could not archive s.jsonl: the archived entry is not a file"])
         self.assertTrue((self.archive / "p" / "s.jsonl").is_dir())
 
     @unittest.skipUnless(os.name == "nt", "junctions exist only on Windows")

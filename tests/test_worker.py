@@ -11,12 +11,13 @@ from unittest import mock
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Slot
 
+from headroom import worker as worker_module
+from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
+from headroom.paths import app_data_dir, is_link
+from headroom.worker import RefreshWorker
 from tests.test_archive import make_dir_link
 from tests.test_limits import GOOD, WRITTEN, status
 from tests.test_sessions import assistant
-from usageapp import worker as worker_module
-from usageapp.__main__ import data_folder_problem, prepare_data_folder, take_lock
-from usageapp.worker import RefreshWorker
 
 # Signals between threads and QLockFile's owner check need an application object.
 APP = QCoreApplication.instance() or QCoreApplication([])
@@ -496,7 +497,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.write_session(assistant())
 
         with mock.patch.object(worker_module.store, "add_token_rows", side_effect=RuntimeError(SECRET)):
-            with self.assertLogs("usageapp", level="ERROR") as logs:
+            with self.assertLogs("headroom", level="ERROR") as logs:
                 self.worker.start()
 
         self.assertEqual(self.archive_errors(), ["RuntimeError"])
@@ -544,7 +545,7 @@ class RefreshWorkerTest(unittest.TestCase):
     def test_logs_and_results_hold_counts_and_file_names_only(self):
         self.write_session(assistant(), '{"broken": "' + SECRET)
 
-        with self.assertLogs("usageapp", level="DEBUG") as logs:
+        with self.assertLogs("headroom", level="DEBUG") as logs:
             self.worker.start()
 
         text = "\n".join(logs.output)
@@ -562,19 +563,20 @@ class DataFolderTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
     def test_a_plain_folder_is_accepted_even_before_it_exists(self):
-        self.assertIsNone(data_folder_problem(self.root / "usageapp"))
+        self.assertIsNone(data_folder_problem(self.root / "headroom"))
 
     def test_a_linked_app_folder_or_parent_is_refused(self):
-        (self.root / "real" / "usageapp").mkdir(parents=True)
-        make_dir_link(self.root / "real" / "usageapp", self.root / "usageapp")
+        (self.root / "real" / "headroom").mkdir(parents=True)
+        make_dir_link(self.root / "real" / "headroom", self.root / "headroom")
         make_dir_link(self.root / "real", self.root / "linked-parent")
-        for folder in (self.root / "usageapp", self.root / "linked-parent" / "usageapp"):
+        for folder in (self.root / "headroom", self.root / "linked-parent" / "headroom"):
             with self.subTest(folder=folder):
+                self.assertIn("Headroom did not start", data_folder_problem(folder))
                 self.assertIn("is a link", data_folder_problem(folder))
 
     def test_a_folder_that_cannot_be_inspected_is_a_startup_error_not_a_link(self):
         # PR #3 review 4: a permission error on a plain folder was reported as a linked data folder.
-        data = self.root / "usageapp"
+        data = self.root / "headroom"
         data.mkdir()
         real = Path.lstat
         for blocked in (data, self.root):
@@ -587,29 +589,129 @@ class DataFolderTest(unittest.TestCase):
 
                 with mock.patch.object(Path, "lstat", denied):
                     problem = data_folder_problem(data)
-                self.assertIn("cannot write to its data folder", problem)
+                self.assertEqual(problem, "Headroom did not start: it cannot write to its data folder.")
                 self.assertNotIn("is a link", problem)
 
     def test_a_file_where_the_app_folder_should_be_is_a_startup_error(self):
         # PR #3 review 2: creating the folder raised before any window, with no message.
-        (self.root / "usageapp").write_text("made-up file", encoding="utf-8")
+        (self.root / "headroom").write_text("made-up file", encoding="utf-8")
         with self.assertRaises(OSError):
-            prepare_data_folder(self.root / "usageapp")
+            prepare_data_folder(self.root / "headroom")
 
     def test_a_log_that_cannot_be_opened_is_a_startup_error_and_frees_the_lock(self):
-        data = self.root / "usageapp"
-        (data / "usageapp.log").mkdir(parents=True)  # a folder where the log file should be
+        data = self.root / "headroom"
+        (data / "headroom.log").mkdir(parents=True)  # a folder where the log file should be
         with self.assertRaises(OSError):
             prepare_data_folder(data)
-        lock = take_lock(data / "usageapp.lock")
+        lock = take_lock(data / "headroom.lock")
         self.assertIsNotNone(lock)
         lock.unlock()
+
+    def test_the_app_folder_and_its_lock_are_named_for_headroom(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}):
+            self.assertEqual(app_data_dir(), self.root / "headroom")
+        data = self.root / "headroom"
+        data.mkdir()
+        held = take_lock(data / "headroom.lock")
+        self.addCleanup(held.unlock)
+        self.assertIsNone(prepare_data_folder(data))  # another copy holds headroom.lock
+
+
+def files_in(folder: Path) -> dict[str, str]:
+    return {path.relative_to(folder).as_posix(): path.read_text("utf-8") for path in folder.rglob("*") if path.is_file()}
+
+
+class DataMoveTest(unittest.TestCase):
+    """D-063: the first start renames v0.1.0's app folder (usageapp) to headroom, before the lock is taken."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.old, self.new = self.root / "usageapp", self.root / "headroom"
+
+    def make_data(self, folder: Path, label: str) -> dict[str, str]:
+        for name in ("usage.duckdb", f"archive/{PROJECT}/s.jsonl"):
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(f"made-up {label} {name}", encoding="utf-8")
+        return files_in(folder)
+
+    def test_the_old_folder_is_renamed_when_the_new_one_is_missing(self):
+        before = self.make_data(self.old, "old")
+        (self.old / "usageapp.log").write_text("made-up log", encoding="utf-8")
+        (self.old / "usageapp.log.1").write_text("made-up rotated log", encoding="utf-8")
+        # Left by a v0.1.0 copy that ended without unlocking: a process ID no running process has, no host name.
+        (self.old / "usageapp.lock").write_text("2147483644\nusageapp.exe\n\n", encoding="utf-8")
+
+        self.assertIsNone(move_old_data(self.old, self.new))
+
+        self.assertFalse(self.old.exists())
+        logs = {"headroom.log": "made-up log", "headroom.log.1": "made-up rotated log"}
+        self.assertEqual(files_in(self.new), before | logs)  # the stale usageapp.lock is gone
+        with self.assertNoLogs("headroom"):
+            log_old_folder_left(self.old, self.new)
+
+    def test_when_both_folders_exist_the_new_one_is_used_and_the_old_one_left_with_a_warning(self):
+        old_before, new_before = self.make_data(self.old, "old"), self.make_data(self.new, "new")
+
+        self.assertIsNone(move_old_data(self.old, self.new))
+
+        self.assertEqual(files_in(self.old), old_before)
+        self.assertEqual(files_in(self.new), new_before)
+        with self.assertLogs("headroom", level="WARNING") as logs:
+            log_old_folder_left(self.old, self.new)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(str(self.old), logs.output[0])
+        self.assertIn(str(self.new), logs.output[0])
+
+    def test_without_an_old_folder_nothing_happens(self):
+        self.assertIsNone(move_old_data(self.old, self.new))
+        self.assertFalse(self.new.exists())
+        self.new.mkdir()
+        self.assertIsNone(move_old_data(self.old, self.new))
+        with self.assertNoLogs("headroom"):
+            log_old_folder_left(self.old, self.new)
+
+    def test_a_linked_old_folder_is_never_touched_and_stops_the_start(self):
+        real = self.root / "real"
+        before = self.make_data(real, "old")
+        make_dir_link(real, self.old)
+        for new_exists in (False, True):
+            if new_exists:
+                self.new.mkdir()
+            with self.subTest(new_exists=new_exists):
+                problem = move_old_data(self.old, self.new)
+                self.assertEqual(problem, data_folder_problem(self.old))
+                self.assertIn("is a link", problem)
+                self.assertTrue(is_link(self.old))
+                self.assertEqual(files_in(real), before)
+                self.assertEqual(self.new.exists(), new_exists)
+
+    def test_nothing_moves_while_the_old_app_is_running(self):
+        self.make_data(self.old, "old")
+        held = take_lock(self.old / "usageapp.lock")  # this test process plays the running v0.1.0 copy
+        self.addCleanup(held.unlock)
+        before = files_in(self.old)
+
+        self.assertEqual(move_old_data(self.old, self.new), "Close usageapp before starting Headroom.")
+
+        self.assertEqual(files_in(self.old), before)
+        self.assertFalse(self.new.exists())
+
+    def test_a_failed_rename_leaves_both_folders_and_stops_the_start(self):
+        before = self.make_data(self.old, "old")
+        with open(self.old / "usage.duckdb", "rb"):  # a file in use, so Windows refuses to rename its folder
+            problem = move_old_data(self.old, self.new)
+
+        self.assertIn("Headroom did not start: it could not move", problem)
+        self.assertEqual(files_in(self.old), before)
+        self.assertFalse(self.new.exists())
 
 
 class SingleInstanceLockTest(unittest.TestCase):
     def test_a_second_copy_cannot_take_the_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "usageapp.lock"
+            path = Path(tmp) / "headroom.lock"
             first = take_lock(path)
             self.assertIsNotNone(first)
             # However long the first copy has been open, its lock is not stale.
@@ -627,7 +729,7 @@ class SingleInstanceLockTest(unittest.TestCase):
         # PR #3 review: "already running" is only for a lock another copy holds; other failures are errors.
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(OSError):
-                take_lock(Path(tmp) / "missing folder" / "usageapp.lock")
+                take_lock(Path(tmp) / "missing folder" / "headroom.lock")
 
 
 if __name__ == "__main__":

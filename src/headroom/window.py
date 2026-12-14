@@ -21,15 +21,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from usageapp.limits import LimitReading
-from usageapp.worker import Refresh
+from headroom.limits import LimitReading
+from headroom.worker import Refresh
 
 NO_TOKENS = "No token data yet"
 NO_LIMITS = "No limit data yet — send a message in Claude Code"
 FAILED = "The last refresh failed. Trying again in a minute."
 COPY_FAILED = (
     "Some session files could not be copied from Claude Code, so token totals may be behind. "
-    "Details are in usageapp.log."
+    "Details are in headroom.log."
 )
 FILE_LINES = {
     "missing": "statusline-last.json not found",
@@ -90,7 +90,7 @@ def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> s
     lines = []
     if format_problems:
         noun = "line" if format_problems == 1 else "lines"
-        lines.append(f"{format_problems} session {noun} failed the format check. File names are in usageapp.log.")
+        lines.append(f"{format_problems} session {noun} failed the format check. File names are in headroom.log.")
     if copy_failures:
         lines.append(COPY_FAILED)
     if failed:
@@ -141,10 +141,13 @@ def add_rows(layout: QVBoxLayout, names: list[str]) -> list[tuple[QLabel, QLabel
     return rows
 
 
+BAR_NAMES = {"five_hour": "fiveHourBar", "seven_day": "weeklyBar"}  # style.qss colors each like its logo ring
+
+
 def limit_card(title: str, window: str, detailed: bool = False) -> tuple[QFrame, Show]:
     card, layout = new_card(title)
     value = QLabel(objectName="bigValue")
-    bar = QProgressBar(textVisible=False, accessibleName=f"{title}, percent used")
+    bar = QProgressBar(textVisible=False, accessibleName=f"{title}, percent used", objectName=BAR_NAMES[window])
     note, file_line = QLabel(objectName="muted"), QLabel(objectName="muted")
     for widget in (value, bar, note, file_line):
         layout.addWidget(widget)
@@ -360,7 +363,7 @@ def build_main_window() -> MainWindow:
     layout.addWidget(tabs)
 
     window = MainWindow(banner, shows)
-    window.setWindowTitle("usageapp")
+    window.setWindowTitle("Headroom")
     window.setCentralWidget(central)
     window.resize(920, 640)
     now = datetime.now(UTC)

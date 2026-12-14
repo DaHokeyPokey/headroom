@@ -8,9 +8,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
+from headroom import store
+from headroom.limits import LimitReading, LimitTracker
 from tests.test_archive import make_dir_link
-from usageapp import store
-from usageapp.limits import LimitReading, LimitTracker
 
 WRITTEN = datetime(2026, 11, 11, 10, 0, tzinfo=UTC)  # the status file's modified time in these tests
 FIVE_RESET = 1794436200

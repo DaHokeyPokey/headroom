@@ -31,7 +31,7 @@ def claude_projects_dir() -> Path:
 
 
 def app_data_dir() -> Path:
-    return Path(os.environ["LOCALAPPDATA"]) / "usageapp"
+    return Path(os.environ["LOCALAPPDATA"]) / "headroom"
 
 
 def archive_dir() -> Path:

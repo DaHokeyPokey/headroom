@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from usageapp import sessions
-from usageapp.sessions import TokenRow
+from headroom import sessions
+from headroom.sessions import TokenRow
 
 
 def assistant(msg_id="msg_1", req_id="req_1", model="claude-test", **extra_usage):
@@ -123,7 +123,7 @@ class ReadTokenRowsTest(unittest.TestCase):
 
         self.assertEqual(result.rows, [ROW])
         self.assertEqual(result.problems, 9)
-        self.assertEqual(logs.output, ["WARNING:usageapp.sessions:9 line(s) in sess-1.jsonl failed the format check"])
+        self.assertEqual(logs.output, ["WARNING:headroom.sessions:9 line(s) in sess-1.jsonl failed the format check"])
 
     def test_text_that_cannot_be_stored_is_counted(self):
         # json.dumps escapes the lone surrogate, and json.loads turns it back into text UTF-8 cannot encode.

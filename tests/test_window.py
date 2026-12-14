@@ -3,15 +3,16 @@
 import os
 import unittest
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
 
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QTableWidget
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QProgressBar, QTableWidget
 
-from usageapp import window as window_module
-from usageapp.limits import LimitReading
-from usageapp.window import (
+from headroom import window as window_module
+from headroom.limits import LimitReading
+from headroom.window import (
     NO_LIMITS,
     NO_TOKENS,
     banner_text,
@@ -21,14 +22,14 @@ from usageapp.window import (
     project_label,
     stamp,
 )
-from usageapp.worker import Refresh
+from headroom.worker import Refresh
 
 APP = QApplication.instance() or QApplication([])
 
 FAILED = "The last refresh failed. Trying again in a minute."
 COPY_FAILED = (
     "Some session files could not be copied from Claude Code, so token totals may be behind. "
-    "Details are in usageapp.log."
+    "Details are in headroom.log."
 )
 NOT_FOUND = "statusline-last.json not found"
 CANT_READ = "statusline-last.json can't be read"
@@ -80,13 +81,13 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(stamp(local(2026, 11, 13, 9, 7).astimezone(UTC)), "Last Updated: 09:07 (2026-11-13)")
 
     def test_banner(self):
-        lines = "1 session line failed the format check. File names are in usageapp.log."
+        lines = "1 session line failed the format check. File names are in headroom.log."
         self.assertEqual(banner_text(0, False), "")
         self.assertEqual(banner_text(1, False), lines)
         self.assertEqual(banner_text(0, True), FAILED)
         self.assertEqual(
             banner_text(12, True),
-            f"12 session lines failed the format check. File names are in usageapp.log.\n{FAILED}",
+            f"12 session lines failed the format check. File names are in headroom.log.\n{FAILED}",
         )
         self.assertEqual(banner_text(0, False, 3), COPY_FAILED)  # PR #3 review 4
 
@@ -154,6 +155,15 @@ class MainWindowTest(unittest.TestCase):
         self.assertIn(NO_TOKENS, texts)
         self.assertIn(NO_LIMITS, texts)
         self.assertNotIn("22.4M", texts)  # no sample numbers left
+
+    def test_the_window_and_its_limit_bars_are_named_for_headroom_and_its_style(self):
+        self.assertEqual(self.window.windowTitle(), "Headroom")
+        # The Home and Limits pages each show both limits; style.qss colors each bar by these names.
+        names = sorted(bar.objectName() for bar in self.window.findChildren(QProgressBar))
+        self.assertEqual(names, ["fiveHourBar", "fiveHourBar", "weeklyBar", "weeklyBar"])
+        style = Path(window_module.__file__).with_name("style.qss").read_text(encoding="utf-8")
+        for name in set(names):
+            self.assertIn(f"QProgressBar#{name}::chunk", style)
 
     def tables(self) -> dict[str, QTableWidget]:
         return {table.accessibleName(): table for table in self.window.findChildren(QTableWidget)}
