@@ -664,8 +664,9 @@ class DataMoveTest(unittest.TestCase):
         with self.assertLogs("headroom", level="WARNING") as logs:
             log_old_folder_left(self.old, self.new)
         self.assertEqual(len(logs.output), 1)
-        self.assertIn(str(self.old), logs.output[0])
-        self.assertIn(str(self.new), logs.output[0])
+        self.assertIn(r"%LOCALAPPDATA%\usageapp", logs.output[0])
+        self.assertIn(r"%LOCALAPPDATA%\headroom", logs.output[0])
+        self.assertNotIn(str(self.root), logs.output[0])  # an absolute path can hold the Windows user name
 
     def test_without_an_old_folder_nothing_happens(self):
         self.assertIsNone(move_old_data(self.old, self.new))

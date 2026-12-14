@@ -89,8 +89,12 @@ def move_old_data(old: Path, new: Path) -> str | None:
 
 def log_old_folder_left(old: Path, new: Path) -> None:
     """Called once the log is open: v0.1.0's folder is still there only when move_old_data found both folders."""
-    if old.exists():
-        log.warning("Using %s and leaving %s as it is, because both folders exist", new, old)
+    if old.exists():  # folder names only: the full path can hold the Windows user name
+        log.warning(
+            "Using %s and leaving %s as it is, because both folders exist",
+            rf"%LOCALAPPDATA%\{new.name}",
+            rf"%LOCALAPPDATA%\{old.name}",
+        )
 
 
 def setup_logging(path: Path) -> None:
