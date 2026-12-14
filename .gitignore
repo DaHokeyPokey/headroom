@@ -53,7 +53,7 @@ __pycache__/
 # PyInstaller output
 build/
 dist/
-usageapp.spec
+Headroom.spec
 
 # Local environment and secrets
 .env

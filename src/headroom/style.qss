@@ -1,14 +1,16 @@
-/* Palette: background #0f1218, card #1a1f2b, line #2a3140,
-   text #e8ecf3, muted text #9aa5b8, accent #f0916b */
+/* Palette, from the Headroom logo: background #111318, card #181b22, line and bar track #2a2e38,
+   text #e8eaf0, muted text #8b93a7, accent #7c8cff (the weekly ring),
+   5-hour bar #ffb547 (the 5-hour ring), weekly bar #7c8cff,
+   warning banner background #2a2214 with border #ffb547 */
 
 QWidget {
-    color: #e8ecf3;
+    color: #e8eaf0;
     font-family: "Segoe UI";
     font-size: 14px;
 }
 
 QMainWindow {
-    background: #0f1218;
+    background: #111318;
 }
 
 /* The focus border on the tab replaces the default dotted focus rectangle. */
@@ -19,7 +21,7 @@ QTabBar {
 
 QTabBar::tab {
     background: transparent;
-    color: #9aa5b8;
+    color: #8b93a7;
     border: 1px solid transparent;
     border-radius: 8px;
     padding: 8px 18px;
@@ -31,27 +33,27 @@ QTabBar::tab:first {
 }
 
 QTabBar::tab:hover {
-    background: #1a1f2b;
-    color: #e8ecf3;
+    background: #181b22;
+    color: #e8eaf0;
 }
 
 QTabBar::tab:selected {
-    background: #1a1f2b;
-    color: #f0916b;
+    background: #181b22;
+    color: #7c8cff;
 }
 
 QTabBar::tab:focus {
-    border-color: #f0916b;
+    border-color: #7c8cff;
 }
 
 QFrame#card {
-    background: #1a1f2b;
-    border: 1px solid #2a3140;
+    background: #181b22;
+    border: 1px solid #2a2e38;
     border-radius: 12px;
 }
 
 QLabel#cardTitle {
-    color: #9aa5b8;
+    color: #8b93a7;
     font-size: 13px;
     font-weight: 600;
 }
@@ -62,16 +64,16 @@ QLabel#bigValue {
 }
 
 QLabel#muted {
-    color: #9aa5b8;
+    color: #8b93a7;
 }
 
 QLabel#updated {
-    color: #9aa5b8;
+    color: #8b93a7;
     font-size: 12px;
 }
 
 QProgressBar {
-    background: #2a3140;
+    background: #2a2e38;
     border: none;
     border-radius: 4px;
     min-height: 8px;
@@ -79,31 +81,40 @@ QProgressBar {
 }
 
 QProgressBar::chunk {
-    background: #f0916b;
+    background: #7c8cff;
     border-radius: 4px;
+}
+
+/* Each limit bar takes the color of its ring in the logo; any other bar keeps the accent. */
+QProgressBar#fiveHourBar::chunk {
+    background: #ffb547;
+}
+
+QProgressBar#weeklyBar::chunk {
+    background: #7c8cff;
 }
 
 /* The strip above the tabs: format problems and failed refreshes. */
 QLabel#banner {
-    background: #2b2019;
-    border: 1px solid #f0916b;
+    background: #2a2214;
+    border: 1px solid #ffb547;
     border-radius: 8px;
     padding: 8px 12px;
     margin: 14px 20px 0 20px;
 }
 
 QTableWidget {
-    background: #1a1f2b;
-    border: 1px solid #2a3140;
+    background: #181b22;
+    border: 1px solid #2a2e38;
     border-radius: 12px;
-    gridline-color: #2a3140;
-    selection-background-color: #2a3140;
-    selection-color: #e8ecf3;
+    gridline-color: #2a2e38;
+    selection-background-color: #2a2e38;
+    selection-color: #e8eaf0;
     outline: none;
 }
 
 QTableWidget:focus {
-    border-color: #f0916b;
+    border-color: #7c8cff;
 }
 
 QTableWidget::item {
@@ -111,23 +122,23 @@ QTableWidget::item {
 }
 
 QHeaderView::section {
-    background: #1a1f2b;
-    color: #9aa5b8;
+    background: #181b22;
+    color: #8b93a7;
     border: none;
-    border-bottom: 1px solid #2a3140;
+    border-bottom: 1px solid #2a2e38;
     padding: 8px 10px;
     font-size: 13px;
     font-weight: 600;
 }
 
 QScrollBar:vertical {
-    background: #1a1f2b;
+    background: #181b22;
     width: 10px;
     margin: 4px 2px;
 }
 
 QScrollBar::handle:vertical {
-    background: #2a3140;
+    background: #2a2e38;
     border-radius: 3px;
     min-height: 24px;
 }

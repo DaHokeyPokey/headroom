@@ -11,7 +11,7 @@ import stat
 import threading
 from pathlib import Path
 
-from usageapp.paths import is_link, is_link_entry
+from headroom.paths import is_link, is_link_entry
 
 log = logging.getLogger(__name__)
 

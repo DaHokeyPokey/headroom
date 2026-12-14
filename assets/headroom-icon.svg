@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Headroom</title>
+  <rect width="256" height="256" rx="56" fill="#14161c"/>
+  <g fill="none" stroke-linecap="round" stroke-width="20" transform="rotate(135 128 136)">
+    <!-- outer ring: weekly limit -->
+    <circle cx="128" cy="136" r="84" stroke="#2a2e38" stroke-dasharray="395.84 1000"/>
+    <circle cx="128" cy="136" r="84" stroke="#7c8cff" stroke-dasharray="217.7 1000"/>
+    <!-- inner ring: 5-hour limit -->
+    <circle cx="128" cy="136" r="52" stroke="#2a2e38" stroke-dasharray="245.04 1000"/>
+    <circle cx="128" cy="136" r="52" stroke="#ffb547" stroke-dasharray="196.0 1000"/>
+  </g>
+  <circle cx="128" cy="136" r="9" fill="#e8eaf0"/>
+</svg>
