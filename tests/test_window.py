@@ -158,11 +158,12 @@ class MainWindowTest(unittest.TestCase):
 
     def test_the_window_and_its_limit_bars_are_named_for_headroom_and_its_style(self):
         self.assertEqual(self.window.windowTitle(), "Headroom")
-        # The Home and Limits pages each show both limits; style.qss colors each bar by these names.
-        names = sorted(bar.objectName() for bar in self.window.findChildren(QProgressBar))
-        self.assertEqual(names, ["fiveHourBar", "fiveHourBar", "weeklyBar", "weeklyBar"])
+        # The Home and Limits pages each show both limits; style.qss colors each bar by its limit's name.
+        bars = sorted((bar.accessibleName(), bar.objectName()) for bar in self.window.findChildren(QProgressBar))
+        five_hour, weekly = ("5-hour usage, percent used", "fiveHourBar"), ("Weekly usage, percent used", "weeklyBar")
+        self.assertEqual(bars, [five_hour, five_hour, weekly, weekly])
         style = Path(window_module.__file__).with_name("style.qss").read_text(encoding="utf-8")
-        for name in set(names):
+        for _, name in (five_hour, weekly):
             self.assertIn(f"QProgressBar#{name}::chunk", style)
 
     def tables(self) -> dict[str, QTableWidget]:
