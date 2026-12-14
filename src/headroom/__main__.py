@@ -48,24 +48,39 @@ def take_lock(path: Path) -> QLockFile | None:
     raise OSError(f"could not create {path.name}: {lock.error().name}")
 
 
+def old_app_running(lock: Path) -> bool:
+    """True while a running v0.1.0 copy holds its lock file, or when it cannot tell. On Windows, QLockFile keeps a
+    held lock file open without write sharing, so opening it for writing fails, while a stale one opens. Nothing
+    is written, so the file and its folder stay as they are."""
+    try:
+        with open(lock, "r+b"):
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def move_old_data(old: Path, new: Path) -> str | None:
     """Move v0.1.0's app folder (usageapp) to the new name on the first start, before the lock is taken (D-063).
     Why the app must not start, or None. The move is one rename on the same volume, so nothing is copied or
     deleted, and a failed rename leaves both folders as they were. A linked old folder is never touched."""
     problem = data_folder_problem(old)
-    if problem or not old.exists() or new.exists():
-        return problem  # with both folders there, log_old_folder_left notes it once the log is open
+    if problem or not old.exists():
+        return problem
+    if old_app_running(old / "usageapp.lock"):
+        return OLD_APP_RUNNING
+    if new.exists():
+        return None  # log_old_folder_left notes it once the log is open
     try:
-        lock = take_lock(old / "usageapp.lock")
-        if lock is None:
-            return OLD_APP_RUNNING
-        lock.unlock()  # this also removes usageapp.lock, which no running copy holds
         old.rename(new)
     except OSError:
         return (
             f"Headroom did not start: it could not move its data from {old} to {new}. "
             "Close any program that is using that folder, then start Headroom again."
         )
+    with contextlib.suppress(OSError):  # no running copy held it, so it is stale; a left-over one does no harm
+        (new / "usageapp.lock").unlink(missing_ok=True)
     for suffix in ("", ".1"):  # the log and its rotated copy
         with contextlib.suppress(OSError):  # the data has moved; a log left under its old name does no harm
             (new / f"usageapp.log{suffix}").rename(new / f"headroom.log{suffix}")

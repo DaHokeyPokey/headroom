@@ -617,6 +617,10 @@ class DataFolderTest(unittest.TestCase):
         self.assertIsNone(prepare_data_folder(data))  # another copy holds headroom.lock
 
 
+# Left by a v0.1.0 copy that ended without unlocking: a process ID no running process has, and no host name.
+STALE_LOCK = "2147483644\nusageapp.exe\n\n"
+
+
 def files_in(folder: Path) -> dict[str, str]:
     return {path.relative_to(folder).as_posix(): path.read_text("utf-8") for path in folder.rglob("*") if path.is_file()}
 
@@ -640,8 +644,7 @@ class DataMoveTest(unittest.TestCase):
         before = self.make_data(self.old, "old")
         (self.old / "usageapp.log").write_text("made-up log", encoding="utf-8")
         (self.old / "usageapp.log.1").write_text("made-up rotated log", encoding="utf-8")
-        # Left by a v0.1.0 copy that ended without unlocking: a process ID no running process has, no host name.
-        (self.old / "usageapp.lock").write_text("2147483644\nusageapp.exe\n\n", encoding="utf-8")
+        (self.old / "usageapp.lock").write_text(STALE_LOCK, encoding="utf-8")
 
         self.assertIsNone(move_old_data(self.old, self.new))
 
@@ -697,6 +700,34 @@ class DataMoveTest(unittest.TestCase):
 
         self.assertEqual(files_in(self.old), before)
         self.assertFalse(self.new.exists())
+
+    def test_with_both_folders_the_start_still_waits_for_the_old_app_to_close(self):
+        # PR #6 review R1: with both folders there, Headroom started while v0.1.0 was still running.
+        self.make_data(self.old, "old")
+        new_before = self.make_data(self.new, "new")
+        held = take_lock(self.old / "usageapp.lock")  # this test process plays the running v0.1.0 copy
+        self.addCleanup(held.unlock)
+        old_before = files_in(self.old)
+
+        self.assertEqual(move_old_data(self.old, self.new), "Close usageapp before starting Headroom.")
+
+        self.assertEqual(files_in(self.old), old_before)
+        self.assertEqual(files_in(self.new), new_before)  # no headroom.lock or headroom.log either
+        held.unlock()
+        self.assertIsNone(move_old_data(self.old, self.new))
+        with self.assertLogs("headroom", level="WARNING"):
+            log_old_folder_left(self.old, self.new)
+
+    def test_with_both_folders_a_stale_old_lock_does_not_stop_the_start(self):
+        self.make_data(self.old, "old")
+        new_before = self.make_data(self.new, "new")
+        (self.old / "usageapp.lock").write_text(STALE_LOCK, encoding="utf-8")
+        old_before = files_in(self.old)
+
+        self.assertIsNone(move_old_data(self.old, self.new))
+
+        self.assertEqual(files_in(self.old), old_before)  # the stale lock file too
+        self.assertEqual(files_in(self.new), new_before)
 
     def test_a_failed_rename_leaves_both_folders_and_stops_the_start(self):
         before = self.make_data(self.old, "old")
