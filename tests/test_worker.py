@@ -730,7 +730,9 @@ class DataMoveTest(unittest.TestCase):
         self.assertEqual(files_in(self.new), new_before)
 
     def test_a_failed_rename_leaves_both_folders_and_stops_the_start(self):
-        before = self.make_data(self.old, "old")
+        self.make_data(self.old, "old")
+        (self.old / "usageapp.lock").write_text(STALE_LOCK, encoding="utf-8")  # PR #6 review R3: kept as well
+        before = files_in(self.old)
         with open(self.old / "usage.duckdb", "rb"):  # a file in use, so Windows refuses to rename its folder
             problem = move_old_data(self.old, self.new)
 
