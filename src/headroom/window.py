@@ -523,7 +523,9 @@ def projects_page() -> tuple[QWidget, list[Show]]:
                 box.clear()
                 box.addItem("All")  # no data: matches every row
                 for value in sorted({row[1 + index] for row in rows if row[-1] > 0}):  # values with tokens (AID-031)
-                    box.addItem(HARNESSES.get(value, value) if FILTERS[index] == "Harness" else value, value)
+                    label = HARNESSES.get(value, value) if FILTERS[index] == "Harness" else value
+                    # Quoted, so a value named All never reads as the wildcard; its data stays the value.
+                    box.addItem(f'"{label}"' if label == "All" else label, value)
                 box.setCurrentIndex(max(box.findData(chosen), 0))  # a value that is gone goes back to All
         draw()
 

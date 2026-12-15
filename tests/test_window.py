@@ -649,6 +649,26 @@ class MainWindowTest(unittest.TestCase):
         self.assertTrue(self.tree().isHidden())
         self.assertEqual([box.count() for box in self.filters()], [1, 1, 1])  # All only
 
+    def test_a_model_named_all_reads_apart_from_the_wildcard(self):
+        # PR #16 review 1: a session's model can be any text, "All" too, so two entries read "All" for 3 and 10 tokens.
+        rows = [day_row(15, model="All", counts=(3, 0, 0, 0)), day_row(15, counts=(7, 0, 0, 0))]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+        model = self.filters()[0]
+        self.assertEqual([model.itemText(index) for index in range(model.count())], ["All", '"All"', "claude-opus-5-5"])
+
+        model.setCurrentIndex(model.findData("All"))  # the model named All
+        self.assertEqual(model.currentText(), '"All"')
+        self.assertEqual(self.shown(), [("D:\\made\\up", "3", [("2026-12-15", "3")])])
+        model.setCurrentIndex(0)  # the wildcard
+        self.assertEqual(self.shown(), [("D:\\made\\up", "10", [("2026-12-15", "10")])])
+
+        model.setCurrentIndex(model.findData("All"))
+        self.window.show_refresh(REFRESH._replace(by_day=rows))  # still there: kept
+        self.assertEqual((model.currentText(), model.currentData()), ('"All"', "All"))
+        self.window.show_refresh(REFRESH._replace(by_day=rows[1:]))  # gone: back to the wildcard
+        self.assertEqual((model.currentText(), model.currentData()), ("All", None))
+        self.assertEqual(self.shown(), [("D:\\made\\up", "7", [("2026-12-15", "7")])])
+
     def test_a_chosen_value_gone_after_a_refresh_goes_back_to_all(self):
         self.window.show_refresh(REFRESH)
         _, effort, harness = self.filters()
