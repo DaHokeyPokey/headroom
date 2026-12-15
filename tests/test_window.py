@@ -196,6 +196,10 @@ class WeekTest(unittest.TestCase):
         self.assertEqual(oldest_week(SLICES), 1)
         self.assertEqual(oldest_week([slice_row(-15)]), 2)
         self.assertEqual(oldest_week([]), 0)
+        # PR #15 review 1: a row of four zero counts is stored, but it holds no token.
+        self.assertEqual(oldest_week([slice_row(-15, total=0), slice_row(-1)]), 0)
+        self.assertEqual(oldest_week([slice_row(-15, total=0)]), 0)
+        self.assertEqual(oldest_week([slice_row(-15, total=0), slice_row(-9)]), 1)
 
     def test_the_token_axis_reads_like_the_cards(self):
         cases = {0: (1, "%g"), 999: (1, "%g"), 1_000: (1_000, "%gK"), 2_500_000: (1_000_000, "%gM")}
@@ -301,6 +305,19 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertIn("Dec 8 13:00 \u2013 Dec 15 13:00", self.texts())
         self.assertEqual((back.isEnabled(), forward.isEnabled()), (True, False))
+
+    def test_previous_week_stops_at_the_first_token_not_at_a_zero_count_row(self):
+        # PR #15 review 1: a row of four zero counts sent Previous week into empty weeks before the first token.
+        _, _, back, _ = self.chart_parts()
+        cases = (
+            ([slice_row(-15, total=0), slice_row(-1)], False),
+            ([slice_row(-15, total=0)], False),
+            ([slice_row(-15, total=0), slice_row(-9)], True),  # an older week with tokens
+        )
+        for rows, enabled in cases:
+            with self.subTest(rows=rows):
+                self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, rows)))
+                self.assertEqual(back.isEnabled(), enabled)
 
     def test_before_any_refresh_the_week_ends_now_and_has_no_tokens(self):
         # The worker sends now as the anchor when there is no weekly reading (AID-022); before a refresh, so does this.

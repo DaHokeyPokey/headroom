@@ -151,8 +151,9 @@ def week_lines(rows: list, weeks_back: int, group: str) -> list[tuple[str, list[
 
 
 def oldest_week(rows: list) -> int:
-    """How many weeks before the current window the earliest token is; 0 without tokens."""
-    return max(((-day - 1) // 7 for day, *_ in rows), default=0)
+    """How many weeks before the current window the earliest token is; 0 without tokens. A row of zero counts is
+    stored but holds no token (PR #15 review 1)."""
+    return max(((-day - 1) // 7 for day, *_, total in rows if day < 0 and total > 0), default=0)
 
 
 def axis_unit(top: int) -> tuple[int, str]:
