@@ -28,21 +28,18 @@ function resetSeconds(window) {
 }
 
 // Whether the file holds exactly these bytes, reading no more than their length. It is opened without following a
-// link where the platform can (Windows cannot) and without waiting on a pipe. A read error counts as different.
+// link where the platform can (Windows cannot) and without waiting on a pipe. A read error is thrown, so the event
+// is skipped rather than writing an unchanged reading again; the next reply tries again.
 function holds(file, bytes) {
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+  const descriptor = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
-    const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
-    const descriptor = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    try {
-      const opened = fs.fstatSync(descriptor);
-      if (!opened.isFile() || opened.size !== bytes.length) return false;
-      const found = Buffer.alloc(bytes.length);
-      return fs.readSync(descriptor, found, 0, bytes.length, 0) === bytes.length && found.equals(bytes);
-    } finally {
-      fs.closeSync(descriptor);
-    }
-  } catch {
-    return false;
+    const opened = fs.fstatSync(descriptor);
+    if (!opened.isFile() || opened.size !== bytes.length) return false;
+    const found = Buffer.alloc(bytes.length);
+    return fs.readSync(descriptor, found, 0, bytes.length, 0) === bytes.length && found.equals(bytes);
+  } finally {
+    fs.closeSync(descriptor);
   }
 }
 

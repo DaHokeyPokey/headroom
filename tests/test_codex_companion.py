@@ -31,6 +31,7 @@ COMPANION = Path(__file__).resolve().parent.parent / "pi" / "codex-limit-file.js
 #   "freeze temporary names": fix the clock and random numbers, so the companion's next name repeats its last
 #   "plant a file at the last temporary name": put a made-up file where the companion last wrote its temporary file
 #   "fail the next rename": the companion's next rename fails, as when Headroom has the file open
+#   "fail the next read": the companion's next read of the file fails
 HARNESS = r"""
 import fs from "node:fs";
 import os from "node:os";
@@ -63,6 +64,15 @@ for (const name of ["openSync", "readFileSync"]) {
     return real(target, ...rest);
   };
 }
+const realRead = fs.readSync;
+let failNextRead = false;
+fs.readSync = (...args) => {
+  if (handling && failNextRead) {
+    failNextRead = false;
+    throw Object.assign(new Error("made-up read failure"), { code: "EIO" });
+  }
+  return realRead(...args);
+};
 // Two registrations share the home, as two Pi sessions do. An event goes to A, or to B when sent as ["B", event].
 const sessions = { A: [], B: [] };
 const { default: register } = await import(pathToFileURL(companion).href);
@@ -89,6 +99,8 @@ for (const event of JSON.parse(events)) {
     fs.writeFileSync(renamedFrom.at(-1), "made-up entry");
   } else if (event === "fail the next rename") {
     failNextRename = true;
+  } else if (event === "fail the next read") {
+    failNextRead = true;
   } else {
     const [session, sent] = Array.isArray(event) ? event : ["A", event];
     const before = stamp();
@@ -274,6 +286,16 @@ class CodexCompanionTest(unittest.TestCase):
         self.assertEqual(result["written"], [BOTH, None, changed_file])
         self.assertEqual(result["files"], [".codex-limit-last.1.tmp", "codex-limit-last.json"])
         self.assertEqual(other.read_text(encoding="utf-8"), "made-up entry")
+
+    def test_a_failed_read_skips_the_event_and_the_next_reply_writes(self):
+        # PR #17 review round 2: a read error is not a missing file, so an identical reading is not written again
+        # with a new file time. The next reply tries again.
+        changed = codex_event({**FIVE, "used_percent": 43})
+
+        written = self.run_companion(codex_event(), "fail the next read", codex_event(), changed)["written"]
+
+        changed_file = {"rate_limits": {"five_hour": {**FIVE_FILE, "used_percentage": 43}, "seven_day": WEEK_FILE}}
+        self.assertEqual(written, [BOTH, None, changed_file])
 
     def test_a_link_on_the_way_to_the_file_is_never_read_or_written_through(self):
         # PR #17 review round 2: as Headroom refuses them (AID-039), a linked ~/.pi, ~/.pi/agent, or file skips the
