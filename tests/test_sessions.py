@@ -318,6 +318,22 @@ class ReadTokenRowsTest(unittest.TestCase):
 
                 self.assertEqual(([row.project for row in result.rows], result.cwd), ([key], cwd))
 
+    def test_a_file_recording_two_matching_cwds_takes_its_project_from_the_first(self):
+        # PR #18 review 1 (T1): both paths flatten to D--work-app, so either could be the file's folder; the first line
+        # that records one decides, for every row, and recorded_cwd, which the worker groups files by, agrees.
+        app, work_app = assistant("msg_1", "req_1"), assistant("msg_2", "req_2")
+        app["cwd"], work_app["cwd"] = "D:\\work\\app", "D:\\work-app"
+        path = self.archive / "D--work-app" / "sess-1.jsonl"
+        for lines, cwd, key in (
+            ((app, work_app), "D:\\work\\app", "d:\\work\\app"),
+            ((work_app, app), "D:\\work-app", "d:\\work-app"),
+        ):
+            with self.subTest(first=cwd):
+                result = self.read(*lines, rel="D--work-app/sess-1.jsonl")
+
+                self.assertEqual(([row.project for row in result.rows], result.cwd), ([key, key], cwd))
+                self.assertEqual(sessions.recorded_cwd(self.archive, path, path.stat().st_size), cwd)
+
     def test_recorded_cwd_reads_only_the_bytes_it_is_given(self):
         # AID-037: the cwd a file had recorded when it was that size, so the worker can tell what an earlier read saw.
         first = json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
