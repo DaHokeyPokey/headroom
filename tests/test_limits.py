@@ -96,10 +96,22 @@ class LimitTrackerTest(unittest.TestCase):
         codex.refresh()
         self.assertEqual((self.snapshot_count(), self.snapshot_count("codex_limit_snapshot")), (3, 3))
 
+        # A real restart (PR #17 review A1): the database is closed and the same file opened again.
         self.path.unlink()
         codex_path.unlink()
-        claude_again = LimitTracker(self.con, self.path)
-        codex_again = LimitTracker(self.con, codex_path, "codex_limit_snapshot")
+        self.con.close()
+        self.con = con = store.connect(self.path.with_name("usage.duckdb"))
+        self.addCleanup(con.close)
+
+        def history(table):
+            return con.execute(f'SELECT "window", used_percentage FROM {table} ORDER BY id').fetchall()
+
+        self.assertEqual(history("limit_snapshot"), [("five_hour", 17.0), ("seven_day", 31.0), ("five_hour", 18.0)])
+        self.assertEqual(
+            history("codex_limit_snapshot"), [("five_hour", 42.0), ("seven_day", 12.0), ("seven_day", 13.0)]
+        )
+        claude_again = LimitTracker(con, self.path)
+        codex_again = LimitTracker(con, codex_path, "codex_limit_snapshot")
 
         claude = {"five_hour": LimitReading(later, 18.0, GOOD["five_hour"].resets_at),
                   "seven_day": GOOD["seven_day"]._replace(updated_at=later)}  # seen again in the later file
