@@ -33,7 +33,40 @@ def assistant(msg_id="msg_1", req_id="req_1", model="claude-test", **extra_usage
 
 
 # Timestamps are checked and stored in one ISO form, so DuckDB never rejects a batch over one.
-ROW = TokenRow("msg_1", "req_1", "2026-11-11T10:00:00+00:00", "sess-1", "proj-a", "claude-test", 10, 20, 30, 40)
+ROW = TokenRow(
+    "msg_1", "req_1", "2026-11-11T10:00:00+00:00", "sess-1", "proj-a", "claude-test", 10, 20, 30, 40, "claude-code",
+    "unknown",
+)
+
+PI_CWD = "D:\\made\\up"  # Claude Code names this folder's project D--made-up
+
+
+def pi_header(session_id="pi-sess-1", cwd=PI_CWD):
+    return {"type": "session", "version": 3, "id": session_id, "timestamp": "2026-11-11T09:59:00.000Z", "cwd": cwd}
+
+
+def pi_message(entry_id="e1", role="assistant", model="made-up-model", thinking="high", **usage):
+    """A made-up Pi Agent message entry. Pi's usage keys differ from Claude Code's."""
+    message = {
+        "role": role,
+        "content": [{"type": "text", "text": "SECRET-CONTENT"}],
+        "provider": "made-up-provider",
+        "model": model,
+        "thinkingLevel": thinking,
+        "usage": {
+            "input": 1, "output": 2, "cacheRead": 4, "cacheWrite": 3, "reasoning": 2, "totalTokens": 10,
+            "cost": {"total": 0.5}, **usage,
+        },
+    }
+    timestamp = "2026-11-11T12:00:00+02:00"
+    return {"type": "message", "id": entry_id, "parentId": None, "timestamp": timestamp, "message": message}
+
+
+# Pi's entry id and its timestamp as written are the key; the timestamp column is the same time in UTC (AID-013).
+PI_ROW = TokenRow(
+    "e1", "2026-11-11T12:00:00+02:00", "2026-11-11T10:00:00+00:00", "pi-sess-1", "D--made-up", "made-up-model",
+    1, 2, 3, 4, "pi", "high",
+)
 
 
 class ReadTokenRowsTest(unittest.TestCase):
@@ -265,6 +298,199 @@ class ReadTokenRowsTest(unittest.TestCase):
         other = {"type": "user", "cwd": "D:\\somewhere\\else", "message": {"content": "hi"}}
 
         self.assertIsNone(self.read(other, rel="D--made-up/sess-1.jsonl").cwd)
+
+    def test_effort_comes_from_per_turn_effort_then_effort(self):
+        # AID-012: both sit on each assistant entry; perTurnEffort wins, and a response with neither is "unknown".
+        def with_effort(msg_id, **fields):
+            line = assistant(msg_id=msg_id, req_id=msg_id)
+            line.update(fields)
+            return line
+
+        result = self.read(
+            with_effort("both", perTurnEffort="xhigh", effort="medium"),
+            with_effort("turn", perTurnEffort="max"),
+            with_effort("effort", effort="medium"),
+            with_effort("odd", perTurnEffort=5, effort="low"),  # not text, so the next field stands in
+            with_effort("none"),
+        )
+
+        self.assertEqual(
+            [(r.message_id, r.harness, r.effort) for r in result.rows],
+            [
+                ("both", "claude-code", "xhigh"),
+                ("turn", "claude-code", "max"),
+                ("effort", "claude-code", "medium"),
+                ("odd", "claude-code", "low"),
+                ("none", "claude-code", "unknown"),
+            ],
+        )
+        self.assertEqual(result.problems, 0)
+
+
+class ProjectNameTest(unittest.TestCase):
+    """PR #13 review 1 (R3), AID-019: d:\\work\\app and D:\\work\\app are one folder on Windows, so one project."""
+
+    def test_a_drive_letter_is_upper_case_in_project_names(self):
+        for cwd in ("d:\\work\\App", "D:\\work\\App"):
+            self.assertEqual(sessions.project_folder_name(cwd), "D--work-App")
+        self.assertEqual(sessions.project_name("d--work-App"), "D--work-App")
+
+    def test_names_without_a_drive_letter_are_unchanged(self):
+        for name in ("D--work-app", "-home-me-app", "--server-share-app", "dd--app", "d-app"):
+            with self.subTest(name=name):
+                self.assertEqual(sessions.project_name(name), name)
+
+    def test_a_lower_case_drive_letter_folder_gives_the_upper_case_project(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "d--made-up" / "sess-1.jsonl"
+        path.parent.mkdir()
+        line = assistant()
+        line["cwd"] = "d:\\made\\up"
+        path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+
+        result = sessions.read_token_rows(Path(tmp.name), path)
+
+        self.assertEqual(([row.project for row in result.rows], result.cwd), (["D--made-up"], "d:\\made\\up"))
+
+
+class ReadPiRowsTest(unittest.TestCase):
+    """Pi Agent session files, archived under pi/ (D-067, AID-014)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "pi" / "--D--made-up--" / "2026-11-11_pi-sess-1.jsonl"
+        self.path.parent.mkdir(parents=True)
+
+    def read(self, *lines):
+        text = "".join(line if isinstance(line, str) else json.dumps(line) + "\n" for line in lines)
+        self.path.write_text(text, encoding="utf-8")
+        return sessions.read_pi_rows(self.path)
+
+    def test_one_row_per_assistant_message_with_usage(self):
+        second = pi_message("e2", model="other-model", thinking="off", input=10, output=20, cacheRead=40, cacheWrite=30)
+        second["timestamp"] = "2026-11-11T10:05:00.000Z"
+
+        result = self.read(
+            pi_header(),
+            {"type": "model_change", "id": "m1", "provider": "made-up-provider", "modelId": "other-model"},
+            {"type": "thinking_level_change", "id": "t1", "thinkingLevel": "xhigh"},  # the message's own level wins
+            pi_message("u1", role="user"),
+            pi_message(),
+            second,
+        )
+
+        self.assertEqual(
+            result.rows,
+            [
+                PI_ROW,
+                PI_ROW._replace(
+                    message_id="e2", request_id="2026-11-11T10:05:00.000Z", timestamp="2026-11-11T10:05:00+00:00",
+                    model="other-model",
+                    input_tokens=10, output_tokens=20, cache_write_tokens=30, cache_read_tokens=40, effort="off",
+                ),
+            ],
+        )
+        self.assertEqual((result.problems, result.cwd, result.open_row), (0, PI_CWD, False))
+
+    def test_claude_code_and_pi_sessions_in_one_folder_are_one_project(self):
+        claude = self.path.parents[2] / "D--made-up" / "sess-1.jsonl"
+        claude.parent.mkdir()
+        claude.write_text(json.dumps(assistant()) + "\n", encoding="utf-8")
+
+        claude_rows = sessions.read_token_rows(claude.parents[1], claude).rows
+
+        self.assertEqual({r.project for r in claude_rows + self.read(pi_header(), pi_message()).rows}, {"D--made-up"})
+
+    def test_lines_without_tokens_are_skipped_and_not_counted(self):
+        no_usage = pi_message("e2")
+        del no_usage["message"]["usage"]
+        # AID-016: a toolResult's usage is a subagent's, whose own session file is counted.
+        tool_result = pi_message("e3", role="toolResult", nestedCalls=[{"input": 5}])
+
+        result = self.read(
+            pi_header(),
+            {"recordType": "made-up-record", "value": 1},  # no type at all
+            {"type": "custom", "id": "c1", "data": {"usage": {"input": 999}}},
+            no_usage,
+            tool_result,
+            pi_message(),
+        )
+
+        self.assertEqual(result.rows, [PI_ROW])
+        self.assertEqual(result.problems, 0)
+
+    def test_a_missing_thinking_level_is_unknown(self):
+        line = pi_message()
+        del line["message"]["thinkingLevel"]
+        odd = pi_message("e2", thinking=["not", "text"])
+
+        result = self.read(pi_header(), line, odd)
+
+        self.assertEqual([r.effort for r in result.rows], ["unknown", "unknown"])
+        self.assertEqual(result.problems, 0)
+
+    def test_malformed_lines_are_counted_and_skipped(self):
+        def broken(entry_id, **changes):
+            line = pi_message(entry_id)
+            for key, value in changes.items():
+                target = line if key in ("id", "timestamp", "message") else line["message"]
+                if value is None:
+                    del target[key]
+                else:
+                    target[key] = value
+            return line
+
+        bad_counts = [broken(f"c{i}") for i in range(4)]
+        bad_counts[0]["message"]["usage"]["input"] = "1"
+        bad_counts[1]["message"]["usage"]["output"] = -1
+        bad_counts[2]["message"]["usage"]["cacheRead"] = 2**63  # past DuckDB's BIGINT
+        del bad_counts[3]["message"]["usage"]["cacheWrite"]
+
+        with self.assertLogs(sessions.log, "WARNING") as logs:
+            result = self.read(
+                pi_header(),
+                "not json\n",
+                "[1, 2]\n",
+                broken("x", id=None),
+                broken("x", timestamp=None),
+                broken("x1", timestamp="not a date"),
+                broken("x2", timestamp="2026-11-11T10:00:00"),  # no zone
+                broken("x3", model=None),
+                broken("x4", model=7),
+                broken("x5", usage="lots"),
+                broken("x6", message="text"),
+                *bad_counts,
+                pi_message(),
+            )
+
+        self.assertEqual(result.rows, [PI_ROW])
+        self.assertEqual(result.problems, 14)
+        self.assertEqual(
+            logs.output, ["WARNING:headroom.sessions:14 line(s) in 2026-11-11_pi-sess-1.jsonl failed the format check"]
+        )
+
+    def test_messages_in_a_file_with_no_usable_header_are_counted(self):
+        for header in ([], [pi_header(cwd="")], [pi_header(session_id=None)], [{"type": "session"}]):
+            with self.subTest(header=header), self.assertLogs(sessions.log, "WARNING"):
+                result = self.read(*header, pi_message(), pi_message("e2"))
+
+                self.assertEqual((result.rows, result.problems, result.cwd), ([], 2, None))
+
+    def test_a_row_from_a_last_line_without_a_newline_is_reported(self):
+        self.assertTrue(self.read(pi_header(), json.dumps(pi_message())).open_row)
+        cut = self.read(pi_header(), pi_message(), '{"type": "message", "cut off')
+
+        self.assertEqual((cut.rows, cut.problems, cut.open_row), ([PI_ROW], 0, False))
+
+    def test_the_same_message_twice_gives_one_row(self):
+        self.assertEqual(self.read(pi_header(), pi_message(), pi_message()).rows, [PI_ROW])
+
+    def test_message_content_is_never_kept(self):
+        result = self.read(pi_header(), pi_message())
+
+        self.assertNotIn("SECRET-CONTENT", repr(result))
 
 
 if __name__ == "__main__":

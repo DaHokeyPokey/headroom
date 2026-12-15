@@ -28,7 +28,7 @@ NO_TOKENS = "No token data yet"
 NO_LIMITS = "No limit data yet — send a message in Claude Code"
 FAILED = "The last refresh failed. Trying again in a minute."
 COPY_FAILED = (
-    "Some session files could not be copied from Claude Code, so token totals may be behind. "
+    "Some session files could not be copied from Claude Code or Pi, so token totals may be behind. "
     "Details are in headroom.log."
 )
 FILE_LINES = {
@@ -85,8 +85,8 @@ def limit_view(
 
 
 def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> str:
-    """The strip above the tabs: the D-022 format-problem count, an incomplete copy from Claude Code, then a failed
-    refresh. Empty hides it."""
+    """The strip above the tabs: the D-022 format-problem count, an incomplete copy from Claude Code or Pi, then a
+    failed refresh. Empty hides it."""
     lines = []
     if format_problems:
         noun = "line" if format_problems == 1 else "lines"

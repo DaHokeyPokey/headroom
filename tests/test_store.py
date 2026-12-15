@@ -12,7 +12,7 @@ from headroom.sessions import TokenRow
 
 
 def row(msg="msg_1", req="req_1", project="D--made-up", ts="2026-11-11T10:00:00.000Z", tokens=(1, 2, 3, 4)):
-    return TokenRow(msg, req, ts, "sess-1", project, "claude-test", *tokens)
+    return TokenRow(msg, req, ts, "sess-1", project, "claude-test", *tokens, "claude-code", "xhigh")
 
 
 T0 = datetime(2026, 11, 11, 10, tzinfo=UTC)
@@ -219,6 +219,31 @@ class StoreTest(unittest.TestCase):
         self.con = store.connect(self.path)
 
         self.assertEqual(store.read_files(self.con), {"D--made-up/sess-1.jsonl": (1, 2, 0, 2, None)})
+
+    def test_a_token_table_from_before_harness_and_effort_gains_the_columns(self):
+        # D-068: databases made before it keep their rows; READ_RULES 4 then reads the archive again to fill both.
+        self.con.close()
+        old = duckdb.connect(str(self.path))
+        old.execute("DROP TABLE token_usage")
+        old.execute(
+            "CREATE TABLE token_usage (message_id VARCHAR NOT NULL, request_id VARCHAR NOT NULL,"
+            " timestamp TIMESTAMPTZ NOT NULL, session_id VARCHAR NOT NULL, project VARCHAR NOT NULL,"
+            " model VARCHAR NOT NULL, input_tokens BIGINT NOT NULL, output_tokens BIGINT NOT NULL,"
+            " cache_write_tokens BIGINT NOT NULL, cache_read_tokens BIGINT NOT NULL,"
+            " PRIMARY KEY (message_id, request_id))"
+        )
+        old.execute("INSERT INTO token_usage VALUES ('msg_1', 'req_1', '2026-11-11T10:00Z', 's', 'p', 'm', 1, 2, 3, 4)")
+        old.close()
+
+        self.con = store.connect(self.path)
+        store.add_token_rows(self.con, [row(msg="msg_2")])
+
+        self.assertEqual(self.columns("token_usage"), list(TokenRow._fields))
+        self.assertEqual(store.token_totals(self.con), (2, 4, 6, 8, 20))
+        self.assertEqual(
+            self.con.execute("SELECT message_id, harness, effort FROM token_usage ORDER BY message_id").fetchall(),
+            [("msg_1", None, None), ("msg_2", "claude-code", "xhigh")],
+        )
 
     def test_values_are_parameters_not_sql(self):
         tricky = "x'); DROP TABLE token_usage; --"

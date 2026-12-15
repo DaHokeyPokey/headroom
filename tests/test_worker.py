@@ -11,13 +11,16 @@ from unittest import mock
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Slot
 
+import duckdb
+
+from headroom import archive as archive_module
 from headroom import worker as worker_module
 from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
 from headroom.paths import app_data_dir, is_link
 from headroom.worker import RefreshWorker
 from tests.test_archive import make_dir_link
 from tests.test_limits import GOOD, WRITTEN, status
-from tests.test_sessions import assistant
+from tests.test_sessions import assistant, pi_header, pi_message
 
 # Signals between threads and QLockFile's owner check need an application object.
 APP = QCoreApplication.instance() or QCoreApplication([])
@@ -46,13 +49,17 @@ class RefreshWorkerTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        self.root = root = Path(tmp.name)
         self.source = root / ".claude" / "projects"
         self.session = self.source / PROJECT / "sess-1.jsonl"
         self.session.parent.mkdir(parents=True)
         self.status_path = root / ".claude" / "statusline-last.json"
+        self.pi_source = root / ".pi" / "agent" / "sessions"  # not made: no Pi sessions unless a test writes one
+        self.pi_session = self.pi_source / "--D--made-up--" / "2026-11-11_pi-sess-1.jsonl"
         self.archive = root / "app" / "archive"
-        self.worker = RefreshWorker(self.source, self.archive, root / "app" / "usage.duckdb", self.status_path)
+        self.worker = RefreshWorker(
+            self.source, self.pi_source, self.archive, root / "app" / "usage.duckdb", self.status_path
+        )
         self.addCleanup(self.worker.stop)  # closes the database before the folder is removed
         self.results, self.failures = [], []
         self.worker.refreshed.connect(lambda result: self.results.append(result))
@@ -60,6 +67,12 @@ class RefreshWorkerTest(unittest.TestCase):
 
     def write_session(self, *lines):
         with open(self.session, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
+
+    def write_pi(self, *lines):
+        self.pi_session.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.pi_session, "a", encoding="utf-8") as f:
             for line in lines:
                 f.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
 
@@ -108,7 +121,9 @@ class RefreshWorkerTest(unittest.TestCase):
     def restart(self) -> tuple[RefreshWorker, list]:
         """Stop the worker and start a new one on the same folders and database, as an app restart does."""
         self.worker.stop()
-        again = RefreshWorker(self.source, self.archive, self.archive.parent / "usage.duckdb", self.status_path)
+        again = RefreshWorker(
+            self.source, self.pi_source, self.archive, self.archive.parent / "usage.duckdb", self.status_path
+        )
         self.addCleanup(again.stop)
         results = []
         again.refreshed.connect(results.append)
@@ -541,6 +556,305 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(len(work_threads), 1)
         self.assertNotEqual(work_threads[0], main)
         self.assertEqual(catcher.thread_id, main)
+
+    def stored(self, sql: str) -> list:
+        return self.worker._con.execute(sql).fetchall()
+
+    def test_pi_sessions_are_archived_under_pi_and_counted_with_claude_codes(self):
+        # D-067: one project for both tools' sessions in D:\made\up, and every row says which tool and effort.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+
+        self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())  # Claude Code's files stay where they were
+        self.assertEqual((self.archive / "pi" / self.pi_session.relative_to(self.pi_source)).read_bytes(),
+                         self.pi_session.read_bytes())
+        self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 11, 22, 33, 44, 110)])
+        self.assertEqual((result.copy_failures, result.format_problems), (0, 0))
+        self.assertEqual(
+            self.stored("SELECT harness, effort, model FROM token_usage ORDER BY harness"),
+            [("claude-code", "unknown", "claude-test"), ("pi", "high", "made-up-model")],
+        )
+        for table in ("token_usage", "project", "archived_file"):  # no row or column holds message text
+            self.assertNotIn(SECRET, repr(self.stored(f"SELECT COLUMNS(*)::VARCHAR FROM {table}")))  # no pytz needed
+
+    def test_a_drive_letter_in_either_case_is_one_project(self):
+        # PR #13 review 1 (R3), AID-019: Claude Code named this folder from d:\made\up, and Pi recorded D:\made\up.
+        self.session.parent.rmdir()
+        lower = self.source / "d--made-up" / "sess-1.jsonl"
+        lower.parent.mkdir()
+        line = assistant("msg_1", "req_1")
+        line["cwd"] = "d:\\made\\up"
+        lower.write_text(json.dumps(line) + "\n", encoding="utf-8")
+        self.write_pi(pi_header(), pi_message())
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            again.start()
+
+        for result in (self.results[-1], results[-1]):
+            [(project, cwd, *sums)] = result.by_project
+            self.assertEqual((project, sums), (PROJECT, [11, 22, 33, 44, 110]))
+            self.assertIn(cwd, ("d:\\made\\up", "D:\\made\\up"))
+        self.assertIn("d--made-up", [folder.name for folder in self.archive.iterdir()])  # the archive is not renamed
+
+    def test_reading_the_same_files_again_never_counts_a_row_twice(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        self.worker.run_cycle()
+        self.worker.run_cycle()
+        self.write_pi(pi_message("e2"))  # an append is read again from the start
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            again.start()
+
+        self.assertEqual([r.totals for r in self.results[-1:] + results], [(12, 24, 36, 48, 120)] * 2)
+        self.assertEqual(again._con.execute("SELECT count(*) FROM token_usage").fetchone(), (3,))
+
+    def test_a_database_from_before_harness_and_effort_is_read_again_once(self):
+        # D-068: the columns are added, every archived file is read again under the new rules, and the archive and
+        # totals stay as they were.
+        self.write_session(assistant("msg_1", "req_1"), assistant("msg_2", "req_2"))
+        self.worker.run_cycle()
+        totals = self.results[-1].totals
+        self.worker.stop()
+        db = self.archive.parent / "usage.duckdb"
+        old = duckdb.connect(str(db))  # not store.connect, which would add the columns back
+        old.execute("ALTER TABLE token_usage DROP COLUMN harness")
+        old.execute("ALTER TABLE token_usage DROP COLUMN effort")
+        old.execute("UPDATE archived_file SET rules = 3")  # the rules before D-068
+        old.close()
+        archived = {path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+            again.run_cycle()
+            again.run_cycle()
+
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual([r.totals for r in results], [totals, totals])
+        stored = again._con.execute("SELECT DISTINCT harness, effort FROM token_usage").fetchall()
+        self.assertEqual(stored, [("claude-code", "unknown")])
+        self.assertEqual({path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}, archived)
+
+    def test_an_entry_copied_into_a_forked_pi_session_counts_once(self):
+        # A fork copies earlier entries with the same id and timestamp, which are their key (AID-013).
+        self.write_pi(pi_header(), pi_message())
+        fork = self.pi_session.with_name("2026-11-11_pi-sess-2.jsonl")
+        lines = (pi_header("pi-sess-2"), pi_message(), pi_message("e2"))
+        fork.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].totals, (2, 4, 6, 8, 20))
+
+    def test_no_pi_sessions_folder_means_no_pi_copy_and_no_warning(self):
+        # AID-018: Pi is not installed, so there is nothing to copy and nothing to warn about every minute.
+        self.write_session(assistant())
+        self.worker.run_cycle()  # the first refresh warns that it builds the token rows
+
+        with (
+            mock.patch.object(worker_module, "archive_sessions", wraps=worker_module.archive_sessions) as copy,
+            self.assertNoLogs("headroom", "WARNING"),
+        ):
+            self.worker.run_cycle()
+
+        self.assertEqual([call.args[0] for call in copy.call_args_list], [self.source])
+        self.assertEqual((self.results[-1].copy_failures, self.results[-1].totals[-1]), (0, 100))
+
+    def test_a_broken_link_for_the_pi_sessions_folder_is_refused(self):
+        # AID-018: a link whose target is gone still exists, so the link check refuses and counts it.
+        gone = self.root / "gone"
+        gone.mkdir()
+        self.pi_source.parent.mkdir(parents=True)
+        make_dir_link(gone, self.pi_source)
+        gone.rmdir()
+
+        with self.assertLogs("headroom", "WARNING"):
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+
+    def test_a_linked_app_folder_is_refused_for_pi_sessions_too(self):
+        # AID-017: the Pi run's own root checks stop at the archive folder, so the app folder above it is checked too.
+        self.write_session(assistant())
+        self.write_pi(pi_header(), pi_message())
+        real_app = self.root / "elsewhere"
+        real_app.mkdir()
+        make_dir_link(real_app, self.root / "linked-app")
+        linked = RefreshWorker(
+            self.source, self.pi_source, self.root / "linked-app" / "archive", self.root / "db" / "usage.duckdb",
+            self.status_path,
+        )
+        self.addCleanup(linked.stop)
+        results = []
+        linked.refreshed.connect(results.append)
+
+        with self.assertLogs("headroom", "WARNING") as logs:
+            linked.run_cycle()
+
+        [result] = results
+        self.assertEqual(result.copy_failures, 2)  # Claude Code's run and Pi's each refuse it
+        self.assertEqual(list(real_app.iterdir()), [])
+        self.assertIn("WARNING:headroom.worker:Archive skipped: linked-app is a link", logs.output)
+
+    def pi_elsewhere(self, folder: Path) -> Path:
+        """A Pi sessions tree outside ~/.pi, for a link to point at."""
+        session = folder / "--D--elsewhere--" / "x.jsonl"
+        session.parent.mkdir(parents=True)
+        session.write_text(json.dumps(pi_header()) + "\n" + json.dumps(pi_message()) + "\n", encoding="utf-8")
+        return folder
+
+    def assert_nothing_from_pi(self, copy_failures: int):
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error, result.totals[-1]), (copy_failures, None, 0))
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [])
+
+    def test_a_linked_pi_agent_folder_is_refused(self):
+        elsewhere = self.pi_elsewhere(self.root / "elsewhere" / "sessions").parent
+        self.pi_source.parent.parent.mkdir()
+        make_dir_link(elsewhere, self.pi_source.parent)
+
+        with self.assertLogs("headroom", "WARNING") as logs:
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+        self.assertIn("WARNING:headroom.worker:Archive skipped: agent is a link", logs.output)
+
+    def test_a_linked_pi_sessions_folder_is_refused(self):
+        self.pi_source.parent.mkdir(parents=True)
+        make_dir_link(self.pi_elsewhere(self.root / "elsewhere"), self.pi_source)
+
+        with self.assertLogs("headroom", "WARNING"):
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+
+    def assert_only_claude_code(self, copy_failures: int):
+        """Pi's sessions were neither copied nor read, and Claude Code's refresh went on as usual."""
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error, result.totals[-1]), (copy_failures, None, 100))
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [self.archive / PROJECT / "sess-1.jsonl"])
+
+    def test_a_linked_pi_folder_is_refused(self):
+        # PR #13 review 1 (R1): archive_sessions checks sessions and agent, so a linked ~/.pi above them went unseen.
+        self.write_session(assistant())
+        elsewhere = self.pi_elsewhere(self.root / "elsewhere" / "agent" / "sessions").parents[1]
+        make_dir_link(elsewhere, self.pi_source.parents[1])
+
+        with self.assertLogs("headroom", "WARNING") as logs:
+            self.worker.run_cycle()
+
+        self.assert_only_claude_code(1)
+        self.assertIn("WARNING:headroom.worker:Archive skipped: .pi is a link", logs.output)
+
+    def assert_denied_lookup_is_counted(self, denied: Path):
+        # PR #13 review 1 (R2): os.path.lexists answers False on any error, so a denied lookup passed as "no Pi".
+        self.write_session(assistant())
+        self.write_pi(pi_header(), pi_message())
+        real = Path.lstat
+
+        def lstat(path):
+            if path == denied:
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat):
+            with self.assertLogs("headroom", "WARNING") as logs:
+                self.worker.run_cycle()
+
+        self.assert_only_claude_code(1)
+        self.assertIn(f"WARNING:headroom.worker:Could not inspect {denied.name}: PermissionError", logs.output)
+        self.assertNotIn(str(self.root), "\n".join(logs.output))  # folder names only, never a path
+
+    def test_a_pi_folder_that_cannot_be_inspected_is_counted(self):
+        self.assert_denied_lookup_is_counted(self.pi_source.parents[1])
+
+    def test_a_pi_agent_folder_that_cannot_be_inspected_is_counted(self):
+        self.assert_denied_lookup_is_counted(self.pi_source.parent)
+
+    def test_a_pi_sessions_folder_that_cannot_be_inspected_is_counted(self):
+        self.assert_denied_lookup_is_counted(self.pi_source)
+
+    def test_nothing_below_a_refused_pi_folder_is_looked_up(self):
+        # PR #13 review 2: once ~/.pi is refused, as a link or a failed lookup, agent and sessions are never inspected.
+        pi = self.pi_source.parents[1]
+        make_dir_link(self.pi_elsewhere(self.root / "elsewhere" / "agent" / "sessions").parents[1], pi)
+        real, looked_up, denied = Path.lstat, [], []
+
+        def lstat(path):
+            looked_up.append(path)
+            if path in denied:
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat), self.assertLogs("headroom", "WARNING"):
+            self.worker.run_cycle()  # ~/.pi is a link
+            pi.unlink()  # removes the link itself, never its target
+            self.write_pi(pi_header(), pi_message())
+            denied.append(pi)
+            self.worker.run_cycle()  # ~/.pi cannot be inspected
+
+        self.assertEqual([path for path in looked_up if path.is_relative_to(pi)], [pi, pi])
+        self.assertEqual([result.copy_failures for result in self.results], [1, 1])
+
+    def test_a_linked_pi_archive_folder_is_refused(self):
+        self.write_pi(pi_header(), pi_message())
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.archive.mkdir(parents=True)
+        make_dir_link(outside, self.archive / "pi")
+
+        with self.assertLogs(archive_module.log, "WARNING"):
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_linked_folder_in_the_pi_sessions_folder_is_skipped(self):
+        self.write_pi(pi_header(), pi_message())
+        make_dir_link(self.pi_elsewhere(self.root / "elsewhere") / "--D--elsewhere--", self.pi_source / "--D--linked--")
+
+        self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.totals[-1]), (0, 10))
+        archived = self.archive / "pi" / self.pi_session.relative_to(self.pi_source)
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [archived])
+
+    def test_a_linked_pi_session_file_is_skipped(self):
+        outside = self.pi_elsewhere(self.root / "elsewhere") / "--D--elsewhere--" / "x.jsonl"
+        self.pi_session.parent.mkdir(parents=True)
+        try:
+            os.symlink(outside, self.pi_session)
+        except OSError:
+            self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(0)
+
+    def test_session_files_that_cannot_be_copied_are_counted_from_both_tools(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        real = archive_module._copy_if_changed
+
+        def fails(src, *args):
+            if src in (self.session, self.pi_session):
+                raise PermissionError(13, "made-up copy failure")
+            return real(src, *args)
+
+        with mock.patch.object(archive_module, "_copy_if_changed", fails):
+            with self.assertLogs(archive_module.log, "WARNING"):
+                self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error), (2, None))
 
     def test_logs_and_results_hold_counts_and_file_names_only(self):
         self.write_session(assistant(), '{"broken": "' + SECRET)

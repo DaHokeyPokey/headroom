@@ -28,7 +28,7 @@ APP = QApplication.instance() or QApplication([])
 
 FAILED = "The last refresh failed. Trying again in a minute."
 COPY_FAILED = (
-    "Some session files could not be copied from Claude Code, so token totals may be behind. "
+    "Some session files could not be copied from Claude Code or Pi, so token totals may be behind. "
     "Details are in headroom.log."
 )
 NOT_FOUND = "statusline-last.json not found"

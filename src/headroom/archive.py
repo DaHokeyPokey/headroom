@@ -1,6 +1,6 @@
-"""Copy Claude Code session files into the local archive. Never deletes from it.
+"""Copy Claude Code and Pi Agent session files into the local archive. Never deletes from it.
 
-The archive can hold the only copy of a session after Claude Code removes it,
+The archive can hold the only copy of a session after its tool removes it,
 so every copy goes through a temporary file and an atomic replace.
 """
 
@@ -29,7 +29,7 @@ def archive_sessions(source: Path, archive: Path) -> tuple[int, int]:
     that could not be listed and files that could not be copied, so the pages can say totals may be behind.
     A source folder or file gone since the listing has nothing to copy, so it does not count."""
     with _run_lock:
-        # Never read through a linked projects or .claude folder, or write through a linked archive or app folder.
+        # Never read through a linked sessions folder or its parent, or write through a linked archive or its parent.
         for root in (source, source.parent, archive, archive.parent):
             if is_link(root):
                 log.warning("Archive skipped: %s is a link", root.name)

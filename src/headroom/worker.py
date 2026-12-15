@@ -13,12 +13,13 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from headroom import store
 from headroom.archive import archive_sessions
 from headroom.limits import LimitReading, LimitTracker
-from headroom.paths import is_link_entry
-from headroom.sessions import READ_RULES, read_token_rows
+from headroom.paths import is_link, is_link_entry
+from headroom.sessions import READ_RULES, project_folder_name, project_name, read_pi_rows, read_token_rows
 
 log = logging.getLogger(__name__)
 
 REFRESH_MS = 60_000
+PI_FOLDER = "pi"  # Pi's sessions are archived here, so no archived Claude Code file moves (AID-015)
 
 
 class Refresh(NamedTuple):
@@ -32,7 +33,7 @@ class Refresh(NamedTuple):
     limit_file_state: str  # LimitTracker.file_state
     format_problems: int  # lines across the archive that failed the format check (D-022)
     archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
-    copy_failures: int = 0  # Claude Code folders or files that could not be listed or copied, as archive_sessions
+    copy_failures: int = 0  # Claude Code and Pi folders or files not listed or copied, summed from archive_sessions
 
 
 class RefreshWorker(QObject):
@@ -42,9 +43,13 @@ class RefreshWorker(QObject):
     refreshed = Signal(object)  # a Refresh
     failed = Signal(str)  # the error type only: an error message could quote file contents
 
-    def __init__(self, source: Path, archive: Path, db_path: Path, status_path: Path, interval_ms: int = REFRESH_MS):
+    def __init__(
+        self, source: Path, pi_source: Path, archive: Path, db_path: Path, status_path: Path,
+        interval_ms: int = REFRESH_MS,
+    ):
         super().__init__()
         self._source = source
+        self._pi_source = pi_source
         self._archive = archive
         self._db_path = db_path
         self._status_path = status_path
@@ -118,6 +123,7 @@ class RefreshWorker(QObject):
                 _require_archive(self._archive)
             # Set before the scan, so a failed scan still shows that the copy was incomplete (PR #3 review 5).
             _, copy_failures = archive_sessions(self._source, self._archive)
+            copy_failures += self._archive_pi()
             self._read_archive()
             con = self._con
             self._tokens = (
@@ -139,6 +145,27 @@ class RefreshWorker(QObject):
             archive_error=archive_error,
             copy_failures=copy_failures,
         )
+
+    def _archive_pi(self) -> int:
+        """Copy Pi's sessions into archive/pi, as archive_sessions. Returns the failures."""
+        # ~/.pi, then agent, then sessions, so nothing below a link or a failed lookup is looked at (PR #13 review 1).
+        # Only a missing folder means Pi is not installed (AID-018); a broken link is there, so it is refused.
+        for folder in (self._pi_source.parent.parent, self._pi_source.parent, self._pi_source):
+            try:
+                if is_link_entry(folder.lstat()):
+                    log.warning("Archive skipped: %s is a link", folder.name)
+                    return 1
+            except FileNotFoundError:
+                return 0
+            except OSError as exc:
+                log.warning("Could not inspect %s: %s", folder.name, type(exc).__name__)
+                return 1
+        # archive_sessions checks only archive/pi and archive above its target, so the app folder is checked here
+        # (AID-017).
+        if is_link(self._archive.parent):
+            log.warning("Archive skipped: %s is a link", self._archive.parent.name)
+            return 1
+        return archive_sessions(self._pi_source, self._archive / PI_FOLDER)[1]
 
     def _read_archive(self) -> None:
         """Read new or changed archived files into the database, or raise."""
@@ -171,10 +198,13 @@ class RefreshWorker(QObject):
             if rebuild:
                 store.clear_token_rows(self._con)
             for path, version in changed:
-                parsed = read_token_rows(self._archive, path)
-                store.add_token_rows(self._con, parsed.rows)
                 rel = path.relative_to(self._archive)
-                store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
+                pi = rel.parts[0] == PI_FOLDER
+                parsed = read_pi_rows(path) if pi else read_token_rows(self._archive, path)
+                store.add_token_rows(self._con, parsed.rows)
+                # A Pi file's project is named after the folder its header gives, which is its cwd.
+                project = project_folder_name(parsed.cwd or "") if pi else project_name(rel.parts[0])
+                store.save_project_cwd(self._con, project, parsed.cwd)
                 # A row from a last line with no newline vanishes if text is appended without one, so such a file
                 # gets no digest and its next change rebuilds (D-050). Cut-off last lines give no row and are fine.
                 digest = None if parsed.open_row else _digest(path, version[1])
