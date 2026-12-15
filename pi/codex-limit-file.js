@@ -31,7 +31,7 @@ export default function (pi) {
   let lastWritten = null; // the last file text saved, so an unchanged reading is not written again
 
   pi.on("provider_stream_event", (event) => {
-    let temporary = null;
+    let temporary = null; // set only once this call has created its temporary file, so only that one is removed
     try {
       if (event?.provider !== "openai-codex" || event.data?.type !== "codex.rate_limits") return;
       const limits = event.data.rate_limits;
@@ -49,8 +49,17 @@ export default function (pi) {
       const text = JSON.stringify({ rate_limits: rateLimits });
       if (text === lastWritten) return;
       const folder = path.join(os.homedir(), ".pi", "agent");
-      temporary = path.join(folder, `.codex-limit-last.${process.pid}.tmp`);
-      fs.writeFileSync(temporary, text);
+      // A new name each time, created only if nothing is there yet ("wx"), so a file or link already at that name
+      // is never written through or removed.
+      const unique = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+      const name = path.join(folder, `.codex-limit-last.${unique}.tmp`);
+      const descriptor = fs.openSync(name, "wx");
+      temporary = name;
+      try {
+        fs.writeFileSync(descriptor, text);
+      } finally {
+        fs.closeSync(descriptor);
+      }
       // A rename replaces the file in one step, so Headroom never reads half a file.
       fs.renameSync(temporary, path.join(folder, "codex-limit-last.json"));
       lastWritten = text;

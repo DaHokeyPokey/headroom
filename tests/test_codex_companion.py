@@ -22,8 +22,13 @@ from headroom.paths import codex_limit_file
 NODE = shutil.which("node")
 COMPANION = Path(__file__).resolve().parent.parent / "pi" / "codex-limit-file.js"
 
-# Loads the companion, hands it each event as Pi would, and prints what each event wrote (null for nothing) and
-# the files left in ~/.pi/agent. The string "make agent folder" is a harness step, not an event.
+# Loads the companion, hands it each event as Pi would, and prints what each event wrote (null when it left the
+# file as it was) and the files left in ~/.pi/agent. The file is never deleted between events: a write shows as a
+# new file id, time, or size. These strings are harness steps, not events:
+#   "make agent folder": replace the file at ~/.pi/agent with a folder
+#   "freeze temporary names": fix the clock and random numbers, so the companion's next name repeats its last
+#   "plant a file at the last temporary name": put a made-up file where the companion last wrote its temporary file
+#   "fail the next rename": the companion's next rename fails, as when Headroom has the file open
 HARNESS = r"""
 import fs from "node:fs";
 import os from "node:os";
@@ -35,23 +40,50 @@ if (path.resolve(os.homedir()) !== path.resolve(home)) {
   console.error("Node's home is not the test folder");
   process.exit(2);
 }
+const realRename = fs.renameSync;
+const renamedFrom = [];
+let failNextRename = false;
+fs.renameSync = (from, to) => {
+  renamedFrom.push(from);
+  if (failNextRename) {
+    failNextRename = false;
+    throw Object.assign(new Error("made-up rename failure"), { code: "EPERM" });
+  }
+  return realRename(from, to);
+};
 const handlers = [];
 const { default: register } = await import(pathToFileURL(companion).href);
 register({ on: (name, handler) => handlers.push([name, handler]) });
 const agent = path.join(home, ".pi", "agent");
 const file = path.join(agent, "codex-limit-last.json");
+function stamp() {
+  try {
+    const found = fs.statSync(file, { bigint: true });
+    return `${found.ino}/${found.mtimeNs}/${found.size}`;
+  } catch {
+    return null;
+  }
+}
 const written = [];
 for (const event of JSON.parse(events)) {
   if (event === "make agent folder") {
     fs.rmSync(agent, { force: true });
     fs.mkdirSync(agent);
-    continue;
+  } else if (event === "freeze temporary names") {
+    Date.now = () => 1_800_000_000_000;
+    Math.random = () => 0.5;
+  } else if (event === "plant a file at the last temporary name") {
+    fs.writeFileSync(renamedFrom.at(-1), "made-up entry");
+  } else if (event === "fail the next rename") {
+    failNextRename = true;
+  } else {
+    const before = stamp();
+    for (const [name, handler] of handlers) if (name === "provider_stream_event") await handler(event, {});
+    const after = stamp();
+    written.push(after !== null && after !== before ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
   }
-  if (fs.existsSync(file)) fs.rmSync(file);
-  for (const [name, handler] of handlers) if (name === "provider_stream_event") await handler(event, {});
-  written.push(fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
 }
-const files = fs.existsSync(agent) && fs.statSync(agent).isDirectory() ? fs.readdirSync(agent) : null;
+const files = fs.existsSync(agent) && fs.statSync(agent).isDirectory() ? fs.readdirSync(agent).sort() : null;
 console.log(JSON.stringify({ written, files }));
 """
 
@@ -179,6 +211,33 @@ class CodexCompanionTest(unittest.TestCase):
         result = self.run_companion(codex_event(), codex_event(), "make agent folder", codex_event())
 
         self.assertEqual(result, {"written": [None, None, BOTH], "files": ["codex-limit-last.json"]})
+
+    def test_an_entry_already_at_the_temporary_name_is_never_written_through_or_removed(self):
+        # PR #17 review F1: the temporary file is created only where nothing is yet, so a file or link already at
+        # that name is left alone. A frozen clock and random numbers make the companion's next name repeat its last.
+        changed = codex_event({**FIVE, "used_percent": 43})
+
+        result = self.run_companion(
+            "freeze temporary names", codex_event(), "plant a file at the last temporary name", changed
+        )
+
+        self.assertEqual(result["written"], [BOTH, None])
+        [planted] = [name for name in result["files"] if name != "codex-limit-last.json"]
+        self.assertEqual((self.agent / planted).read_text(encoding="utf-8"), "made-up entry")
+        self.assertEqual(json.loads((self.agent / "codex-limit-last.json").read_text(encoding="utf-8")), BOTH)
+
+    def test_a_failed_rename_keeps_the_old_file_removes_only_its_own_temporary_file_and_the_next_reply_retries(self):
+        # PR #17 review F1.
+        other = self.agent / ".codex-limit-last.1.tmp"  # as another Pi might leave
+        other.write_text("made-up entry", encoding="utf-8")
+        changed = codex_event({**FIVE, "used_percent": 43})
+
+        result = self.run_companion(codex_event(), "fail the next rename", changed, changed)
+
+        changed_file = {"rate_limits": {"five_hour": {**FIVE_FILE, "used_percentage": 43}, "seven_day": WEEK_FILE}}
+        self.assertEqual(result["written"], [BOTH, None, changed_file])
+        self.assertEqual(result["files"], [".codex-limit-last.1.tmp", "codex-limit-last.json"])
+        self.assertEqual(other.read_text(encoding="utf-8"), "made-up entry")
 
     def test_limit_tracker_reads_the_companions_file_with_the_same_numbers(self):
         self.run_companion(codex_event({**FIVE, "used_percent": 42.5}))
