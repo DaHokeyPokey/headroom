@@ -2,7 +2,7 @@
 
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -95,6 +95,7 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.token_totals(self.con), (2 * big, big, big, big, 5 * big))
         self.assertEqual(store.tokens_by_project(self.con)[0][-1], 5 * big)
         self.assertEqual(store.tokens_by_slice(self.con, T0)[0][-1], 5 * big)
+        self.assertEqual(store.tokens_by_day(self.con)[0][-1], 5 * big)
 
     def test_empty_store_totals_are_zero(self):
         store.add_token_rows(self.con, [])
@@ -134,6 +135,30 @@ class StoreTest(unittest.TestCase):
                 (-1, "claude-test", "xhigh", "claude-code", "D--made-up", None, 30),
                 (-1, "other", "high", "pi", "D--made-up", None, 10),
                 (0, "claude-test", "xhigh", "claude-code", "D--made-up", None, 10),
+            ],
+        )
+
+    def test_day_totals_use_the_local_day_by_model_effort_harness_and_project(self):
+        # AID-028: the Projects tab's day rows, with every key its filters use.
+        self.con.execute("SET TimeZone = 'America/Chicago'")
+        store.add_token_rows(
+            self.con,
+            [
+                row(msg="msg_1", ts="2026-11-11T03:00:00Z"),  # 21:00 on Nov 10 in Chicago
+                row(msg="msg_2", ts="2026-11-11T18:00:00Z", project="D--Projects-a"),
+                row(msg="msg_3", ts="2026-11-11T19:00:00Z", project="D--Projects-a", tokens=(10, 20, 30, 40)),
+                row(msg="msg_4", ts="2026-11-11T18:00:00Z")._replace(model="other", harness="pi", effort="high"),
+            ],
+        )
+        store.save_project_cwd(self.con, "D--Projects-a", "D:\\Projects\\a")
+
+        self.assertEqual(
+            store.tokens_by_day(self.con),
+            [
+                (date(2026, 11, 10), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10),
+                (date(2026, 11, 11), "claude-test", "xhigh", "claude-code", "D--Projects-a", "D:\\Projects\\a",
+                 11, 22, 33, 44, 110),
+                (date(2026, 11, 11), "other", "high", "pi", "D--made-up", None, 1, 2, 3, 4, 10),
             ],
         )
 

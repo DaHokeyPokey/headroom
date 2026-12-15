@@ -2,7 +2,7 @@
 
 import os
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, an
 
 from PySide6.QtCharts import QChartView
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -20,12 +21,15 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
 )
 
 from headroom import window as window_module
 from headroom.limits import LimitReading
 from headroom.window import (
     NO_LIMITS,
+    NO_MATCH,
     NO_TOKENS,
     NO_WEEK_TOKENS,
     axis_unit,
@@ -74,10 +78,27 @@ SLICES = [
     slice_row(0, total=999),  # after the current window
 ]
 
+
+def day_row(day, model="claude-opus-5-5", effort="xhigh", harness="claude-code", project="D--made-up",
+            cwd="D:\\made\\up", counts=(1, 2, 3, 4)):
+    """A made-up store.tokens_by_day row, for a day in December 2026."""
+    return date(2026, 12, day), model, effort, harness, project, cwd, *counts, sum(counts)
+
+
+def project_row(name: str, total: int, day: int = 14):
+    """A made-up day row for project D--<name>, whose cwd is unknown, with total input tokens."""
+    return day_row(day, project=f"D--{name}", cwd=None, counts=(total, 0, 0, 0))
+
+
 REFRESH = Refresh(
     refreshed_at=local(2026, 11, 13, 14, 35),
     totals=(1_200_000, 384_000, 2_200_000, 18_600_000, 22_384_000),
     by_slice=(ANCHOR, SLICES),
+    by_day=[
+        day_row(12, counts=(400_000, 0, 0, 0)),
+        day_row(14, counts=(600_000, 0, 0, 0)),
+        day_row(14, effort="high", harness="pi", project="D--other", cwd=None, counts=(5, 0, 0, 0)),
+    ],
     by_project=[
         ("D--made-up", "D:\\made\\up", 1_000_000, 0, 0, 0, 1_000_000),
         ("D--other", None, 5, 0, 0, 0, 5),
@@ -86,6 +107,14 @@ REFRESH = Refresh(
     limit_file_state="missing",
     format_problems=2,
 )
+
+
+def cells(item: QTreeWidgetItem) -> tuple[str, ...]:
+    return tuple(item.text(column) for column in range(item.columnCount()))
+
+
+def children(item: QTreeWidgetItem) -> list[QTreeWidgetItem]:
+    return [item.child(index) for index in range(item.childCount())]
 
 
 def reading(resets_at: datetime, percent: float = 62.4) -> LimitReading:
@@ -249,8 +278,18 @@ class MainWindowTest(unittest.TestCase):
         for _, name in (five_hour, weekly):
             self.assertIn(f"QProgressBar#{name}::chunk", style)
 
-    def tables(self) -> dict[str, QTableWidget]:
-        return {table.accessibleName(): table for table in self.window.findChildren(QTableWidget)}
+    def tree(self) -> QTreeWidget:
+        return self.window.findChild(QTreeWidget)
+
+    def filters(self) -> list[QComboBox]:
+        boxes = {box.accessibleName(): box for box in self.window.findChildren(QComboBox)}
+        return [boxes["Model"], boxes["Effort"], boxes["Harness"]]
+
+    def shown(self) -> list[tuple[str, str, list[tuple[str, str]]]]:
+        """Each project row's label and total, with its day rows' dates and totals."""
+        tree = self.tree()
+        projects = [tree.topLevelItem(index) for index in range(tree.topLevelItemCount())]
+        return [(p.text(0), p.text(5), [(day.text(0), day.text(5)) for day in children(p)]) for p in projects]
 
     def chart_parts(self) -> tuple[QChartView, QComboBox, QPushButton, QPushButton]:
         view = self.window.findChild(QChartView)
@@ -325,7 +364,7 @@ class MainWindowTest(unittest.TestCase):
         peak = slice_row(-1, harness="pi", total=50)  # the highest day, but 50 in the week
         steady = [slice_row(-3, total=30), slice_row(-2, total=30)]  # 60 in the week
         self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [peak, *steady])))
-        self.window.findChild(QComboBox).setCurrentText("Harness")
+        self.chart_parts()[1].setCurrentText("Harness")  # Group by; the Projects tab has combo boxes too
 
         self.assertEqual(self.lines(), [("Claude Code", [0, 0, 0, 0, 30, 30, 0]), ("Pi", [0, 0, 0, 0, 0, 0, 50])])
         pens = [series.pen().color().name() for series in self.window.findChild(QChartView).chart().series()]
@@ -430,13 +469,15 @@ class MainWindowTest(unittest.TestCase):
         self.assertNotIn(NO_TOKENS, texts)
         self.assertIn(banner_text(2, False), texts)
 
-        tables = self.tables()
-        self.assertEqual(list(tables), ["Projects"])  # the Tokens tab's day table is gone
-        projects = tables["Projects"]
-        self.assertEqual(projects.rowCount(), 2)
-        self.assertEqual(projects.item(0, 0).text(), "D:\\made\\up")
-        self.assertEqual(projects.item(0, 5).text(), "1,000,000")
-        self.assertEqual(projects.item(1, 0).text(), "D--other")
+        self.assertEqual(self.window.findChildren(QTableWidget), [])  # the Projects tab is a tree now (AID-029)
+        self.assertEqual(self.tree().accessibleName(), "Projects")
+        self.assertEqual(
+            self.shown(),
+            [
+                ("D:\\made\\up", "1,000,000", [("2026-12-14", "600,000"), ("2026-12-12", "400,000")]),
+                ("D--other", "5", [("2026-12-14", "5")]),
+            ],
+        )
 
         self.window.show_failure("OSError")
         self.assertIn(banner_text(2, True), self.texts())
@@ -458,44 +499,225 @@ class MainWindowTest(unittest.TestCase):
         self.assertEqual(card.minimumSizeHint().width(), usual)
         self.assertIn(name, {label.toolTip() for label in self.window.findChildren(QLabel)})
 
+    def test_a_project_opens_into_its_days_newest_first_and_they_add_up_to_it(self):
+        rows = [
+            day_row(13),
+            day_row(15, counts=(1000, 0, 0, 0)),
+            day_row(15, model="gpt-made-up", effort="unknown", harness="pi", counts=(0, 0, 0, 1)),  # same day: one row
+            day_row(14, project="D--other", cwd=None),
+        ]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+
+        project = self.tree().topLevelItem(0)
+        self.assertFalse(project.isExpanded())
+        self.assertEqual(cells(project), ("D:\\made\\up", "1,001", "2", "3", "5", "1,011"))
+        days = [cells(day) for day in children(project)]
+        self.assertEqual(
+            days, [("2026-12-15", "1,000", "0", "0", "1", "1,001"), ("2026-12-13", "1", "2", "3", "4", "10")]
+        )
+        for column in range(1, 6):
+            number = lambda text: int(text.replace(",", ""))
+            self.assertEqual(sum(number(day[column]) for day in days), number(project.text(column)))
+
+    def test_a_click_enter_and_the_arrow_keys_open_and_close_a_project(self):
+        self.window.show()
+        self.addCleanup(self.window.close)
+        tabs = self.window.findChild(QTabWidget)
+        tabs.setCurrentIndex(tabs.count() - 1)
+        self.window.show_refresh(REFRESH)
+        APP.processEvents()
+        tree = self.tree()
+        project = tree.topLevelItem(0)
+        middle = tree.visualItemRect(project).center()
+
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=middle)
+        self.assertTrue(project.isExpanded())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=middle)
+        self.assertFalse(project.isExpanded())
+        # A double click, as Windows sends one: it opens the project, rather than opening and closing it.
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=middle)
+        QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=middle)
+        QTest.mouseRelease(tree.viewport(), Qt.MouseButton.LeftButton, pos=middle)
+        self.assertTrue(project.isExpanded())
+
+        tree.setCurrentItem(project)
+        for key, expanded in ((Qt.Key.Key_Left, False), (Qt.Key.Key_Right, True), (Qt.Key.Key_Return, False),
+                              (Qt.Key.Key_Enter, True)):  # Enter is the keypad's
+            with self.subTest(key=key):
+                QTest.keyClick(tree, key)
+                self.assertEqual(project.isExpanded(), expanded)
+        tree.setCurrentItem(project.child(0))
+        QTest.keyClick(tree, Qt.Key.Key_Return)  # a day row has nothing to open
+        self.assertTrue(project.isExpanded())
+
+    def test_the_filters_start_at_all_and_are_reached_with_tab(self):
+        for box in self.filters():  # found by their accessible names
+            self.assertEqual(box.currentText(), "All")
+            self.assertEqual(box.focusPolicy(), Qt.FocusPolicy.TabFocus)
+
+    def test_each_filter_and_two_together_narrow_every_row(self):
+        rows = [
+            day_row(14, counts=(1, 0, 0, 0)),
+            day_row(15, effort="high", counts=(10, 0, 0, 0)),
+            day_row(15, model="gpt-made-up", effort="unknown", harness="pi", counts=(100, 0, 0, 0)),
+            day_row(15, harness="pi", project="D--other", cwd=None, counts=(1000, 0, 0, 0)),
+            day_row(13, project="D--other", cwd=None, counts=(5, 0, 0, 0)),
+        ]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+
+        options = [[box.itemText(index) for index in range(box.count())] for box in self.filters()]
+        self.assertEqual(
+            options,
+            [
+                ["All", "claude-opus-5-5", "gpt-made-up"],
+                ["All", "high", "unknown", "xhigh"],
+                ["All", "Claude Code", "Pi"],
+            ],
+        )
+        everything = [
+            ("D--other", "1,005", [("2026-12-15", "1,000"), ("2026-12-13", "5")]),
+            ("D:\\made\\up", "111", [("2026-12-15", "110"), ("2026-12-14", "1")]),
+        ]
+        self.assertEqual(self.shown(), everything)
+        cases = [
+            (("gpt-made-up", "All", "All"), [("D:\\made\\up", "100", [("2026-12-15", "100")])]),
+            (("All", "xhigh", "All"), [everything[0], ("D:\\made\\up", "1", [("2026-12-14", "1")])]),
+            # Sorted by the filtered totals, so D--other drops below.
+            (("All", "All", "Claude Code"), [
+                ("D:\\made\\up", "11", [("2026-12-15", "10"), ("2026-12-14", "1")]),
+                ("D--other", "5", [("2026-12-13", "5")]),
+            ]),
+            (("All", "xhigh", "Pi"), [("D--other", "1,000", [("2026-12-15", "1,000")])]),
+            (("claude-opus-5-5", "high", "All"), [("D:\\made\\up", "10", [("2026-12-15", "10")])]),
+            (("All", "All", "All"), everything),
+        ]
+        for chosen, expected in cases:
+            with self.subTest(chosen=chosen):
+                for box, text in zip(self.filters(), chosen):
+                    box.setCurrentText(text)
+                self.assertEqual(self.shown(), expected)
+
+    def test_filters_that_match_nothing_say_so(self):
+        self.window.show_refresh(REFRESH)
+        _, effort, harness = self.filters()
+
+        effort.setCurrentText("high")  # only D--other, which is Pi's
+        harness.setCurrentText("Claude Code")
+
+        self.assertEqual(NO_MATCH, "No tokens match these filters")
+        self.assertIn(NO_MATCH, self.texts())
+        self.assertTrue(self.tree().isHidden())
+        harness.setCurrentText("All")
+        self.assertNotIn(NO_MATCH, self.texts())
+        self.assertFalse(self.tree().isHidden())
+
+    def test_rows_without_tokens_are_left_out_of_the_rows_and_the_filter_lists(self):
+        # AID-031: the store keeps rows whose four counts are all zero, but they hold no tokens.
+        rows = [
+            day_row(15, counts=(5, 0, 0, 0)),
+            day_row(14, counts=(0, 0, 0, 0)),  # a day with zero counts only
+            day_row(15, model="zero-model", counts=(0, 0, 0, 0)),  # a model seen only without tokens
+            day_row(13, project="D--zero", cwd=None, counts=(0, 0, 0, 0)),  # a project without tokens
+        ]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+
+        self.assertEqual(self.shown(), [("D:\\made\\up", "5", [("2026-12-15", "5")])])
+        model = self.filters()[0]
+        self.assertEqual([model.itemText(index) for index in range(model.count())], ["All", "claude-opus-5-5"])
+
+    def test_a_filter_that_matches_only_rows_without_tokens_says_so(self):
+        rows = [
+            day_row(15, counts=(5, 0, 0, 0)),
+            day_row(15, effort="high", harness="pi", project="D--other", cwd=None, counts=(7, 0, 0, 0)),
+            day_row(14, effort="high", counts=(0, 0, 0, 0)),  # high effort in Claude Code, without tokens
+        ]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+        _, effort, harness = self.filters()
+
+        effort.setCurrentText("high")
+        harness.setCurrentText("Claude Code")
+
+        self.assertIn(NO_MATCH, self.texts())
+        self.assertTrue(self.tree().isHidden())
+
+    def test_history_with_only_rows_without_tokens_says_there_is_no_token_data(self):
+        self.window.show_refresh(REFRESH._replace(by_day=[day_row(15, counts=(0, 0, 0, 0))]))
+
+        texts = self.texts()  # the Home cards have tokens, from by_project
+        self.assertIn(NO_TOKENS, texts)
+        self.assertNotIn(NO_MATCH, texts)
+        self.assertTrue(self.tree().isHidden())
+        self.assertEqual([box.count() for box in self.filters()], [1, 1, 1])  # All only
+
+    def test_a_chosen_value_gone_after_a_refresh_goes_back_to_all(self):
+        self.window.show_refresh(REFRESH)
+        _, effort, harness = self.filters()
+        effort.setCurrentText("high")
+        harness.setCurrentText("Pi")
+
+        rows = [day_row(15), day_row(15, harness="pi", project="D--other", cwd=None)]  # no high effort now
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+
+        self.assertEqual((effort.currentText(), harness.currentText()), ("All", "Pi"))
+        self.assertEqual(self.shown(), [("D--other", "10", [("2026-12-15", "10")])])
+
+    def test_an_open_project_and_the_current_day_stay_across_a_refresh_and_a_filter(self):
+        self.window.show_refresh(REFRESH._replace(by_day=[project_row("a", 10), project_row("b", 1)]))
+        tree = self.tree()
+        tree.topLevelItem(0).setExpanded(True)
+        tree.setCurrentItem(tree.topLevelItem(0).child(0), 3)
+
+        # D--b moves to the top, and D--a gains a newer day above the current one.
+        rows = [project_row("a", 10), project_row("a", 10, day=15), project_row("b", 100)]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+
+        b, a = (tree.topLevelItem(index) for index in range(2))
+        self.assertEqual((a.text(0), a.isExpanded(), b.isExpanded()), ("D--a", True, False))
+        current = tree.currentItem()
+        self.assertEqual((current.parent().text(0), current.text(0), tree.currentColumn()), ("D--a", "2026-12-14", 3))
+
+        self.filters()[2].setCurrentText("Claude Code")  # a filter change redraws the rows too
+
+        self.assertTrue(tree.topLevelItem(1).isExpanded())
+        current = tree.currentItem()
+        self.assertEqual((current.parent().text(0), current.text(0)), ("D--a", "2026-12-14"))
+
     def test_a_refresh_keeps_the_selected_project_selected(self):
         # PR #3 review: the selection followed the row number, so a reordering refresh moved it to another project.
-        a, b = ("D--a", None, 5, 0, 0, 0, 5), ("D--b", None, 1, 0, 0, 0, 1)
-        self.window.show_refresh(REFRESH._replace(by_project=[a, b]))
-        projects = self.tables()["Projects"]
-        projects.selectRow(0)
+        self.window.show_refresh(REFRESH._replace(by_day=[project_row("a", 5), project_row("b", 1)]))
+        tree = self.tree()
+        tree.topLevelItem(0).setSelected(True)
 
-        self.window.show_refresh(REFRESH._replace(by_project=[("D--b", None, 9, 0, 0, 0, 9), a]))
-        self.assertEqual({projects.item(item.row(), 0).text() for item in projects.selectedItems()}, {"D--a"})
+        self.window.show_refresh(REFRESH._replace(by_day=[project_row("a", 5), project_row("b", 9)]))
+        self.assertEqual([item.text(0) for item in tree.selectedItems()], ["D--a"])
 
-        self.window.show_refresh(REFRESH._replace(by_project=[b]))  # gone: nothing is selected in its place
-        self.assertEqual(projects.selectedItems(), [])
+        self.window.show_refresh(REFRESH._replace(by_day=[project_row("b", 1)]))  # gone: nothing is selected instead
+        self.assertEqual(tree.selectedItems(), [])
 
     def test_the_selection_follows_the_project_not_its_text_and_keeps_every_row(self):
         # PR #3 review 2: a project whose cwd was found lost its selection, and only the first selected row stayed.
-        a, b = ("D--a", None, 5, 0, 0, 0, 5), ("D--b", None, 1, 0, 0, 0, 1)
-        self.window.show_refresh(REFRESH._replace(by_project=[a, b]))
-        projects = self.tables()["Projects"]
-        projects.selectAll()
+        self.window.show_refresh(REFRESH._replace(by_day=[project_row("a", 5), project_row("b", 1)]))
+        tree = self.tree()
+        tree.selectAll()
 
-        self.window.show_refresh(REFRESH._replace(by_project=[("D--a", "D:\\a", 5, 0, 0, 0, 5), b]))  # cwd found
+        found = day_row(14, project="D--a", cwd="D:\\a", counts=(5, 0, 0, 0))  # its cwd is found
+        self.window.show_refresh(REFRESH._replace(by_day=[found, project_row("b", 1)]))
 
-        rows = sorted(index.row() for index in projects.selectionModel().selectedRows())
-        self.assertEqual([projects.item(row, 0).text() for row in rows], ["D:\\a", "D--b"])
+        self.assertEqual({item.text(0) for item in tree.selectedItems()}, {"D:\\a", "D--b"})
 
-    def test_the_current_cell_follows_its_project(self):
+    def test_the_current_row_follows_its_project(self):
         # PR #3 review 3: the current cell kept its row number, so the arrow keys moved on from another project.
-        a, b, c = (("D--" + name, None, 1, 0, 0, 0, 1) for name in "abc")
-        self.window.show_refresh(REFRESH._replace(by_project=[a, b, c]))
-        projects = self.tables()["Projects"]
-        projects.setCurrentCell(0, 2)
+        abc = lambda *totals: [project_row(name, total) for name, total in zip("abc", totals)]
+        self.window.show_refresh(REFRESH._replace(by_day=abc(3, 2, 1)))
+        tree = self.tree()
+        tree.setCurrentItem(tree.topLevelItem(0), 2)
 
-        self.window.show_refresh(REFRESH._replace(by_project=[b, c, a]))
-        self.assertEqual((projects.currentRow(), projects.currentColumn()), (2, 2))
-        self.assertEqual([index.row() for index in projects.selectionModel().selectedRows()], [2])
+        self.window.show_refresh(REFRESH._replace(by_day=abc(1, 3, 2)))
+        self.assertEqual((tree.indexOfTopLevelItem(tree.currentItem()), tree.currentColumn()), (2, 2))
+        self.assertEqual([item.text(0) for item in tree.selectedItems()], ["D--a"])
 
-        self.window.show_refresh(REFRESH._replace(by_project=[b, c]))  # gone: no other project takes its place
-        self.assertEqual(projects.currentRow(), -1)
+        self.window.show_refresh(REFRESH._replace(by_day=[project_row("b", 3), project_row("c", 2)]))  # gone
+        self.assertIsNone(tree.currentItem())
 
     def test_a_failed_refresh_still_moves_the_reset_text_on(self):
         # PR #3 review: after a failure the countdown froze until the next good refresh.
@@ -524,7 +746,9 @@ class MainWindowTest(unittest.TestCase):
     def test_an_archive_failure_shows_new_limits_under_the_failure_banner(self):
         # PR #3 review 4: limits have their own file, so an archive failure still brings their new readings.
         limits = {"five_hour": reading(local(2026, 11, 13, 16, 55), 40), "seven_day": None}
-        no_tokens_yet = REFRESH._replace(refreshed_at=None, by_project=[], limits=limits, archive_error="OSError")
+        no_tokens_yet = REFRESH._replace(
+            refreshed_at=None, by_day=[], by_project=[], limits=limits, archive_error="OSError"
+        )
 
         self.window.show_refresh(no_tokens_yet)
 

@@ -103,21 +103,21 @@ QLabel#banner {
     margin: 14px 20px 0 20px;
 }
 
-QTableWidget {
+/* The Projects page's tree. */
+QTreeWidget {
     background: #181b22;
     border: 1px solid #2a2e38;
     border-radius: 12px;
-    gridline-color: #2a2e38;
     selection-background-color: #2a2e38;
     selection-color: #e8eaf0;
     outline: none;
 }
 
-QTableWidget:focus {
+QTreeWidget:focus {
     border-color: #7c8cff;
 }
 
-QTableWidget::item {
+QTreeWidget::item {
     padding: 4px 10px;
 }
 
@@ -148,7 +148,7 @@ QScrollBar::sub-line:vertical {
     height: 0;
 }
 
-/* The Tokens page's graph controls. */
+/* The Tokens page's graph controls and the Projects page's filters. */
 QPushButton,
 QComboBox {
     background: #111318;
