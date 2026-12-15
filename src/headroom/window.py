@@ -1,12 +1,12 @@
 import html
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Iterator
+from datetime import UTC, date, datetime, timedelta
 from itertools import zip_longest
 from pathlib import PureWindowsPath
 
 from PySide6.QtCharts import QBarCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt, Slot
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, Slot
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -19,9 +19,9 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
-    QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -30,6 +30,7 @@ from headroom.limits import LimitReading
 from headroom.worker import Refresh
 
 NO_TOKENS = "No token data yet"
+NO_MATCH = "No tokens match these filters"
 NO_LIMITS = "No limit data yet — send a message in Claude Code"
 FAILED = "The last refresh failed. Trying again in a minute."
 COPY_FAILED = (
@@ -49,6 +50,7 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 WEEK, DAY = timedelta(days=7), timedelta(days=1)
 GROUPS = ("Model + effort", "Harness", "Project")  # the graph's Group by choices; the first is the default
 HARNESSES = {"claude-code": "Claude Code", "pi": "Pi"}
+FILTERS = ("Model", "Effort", "Harness")  # the Projects tab's filters, in store.tokens_by_day's column order
 # Qt Charts does not take style.qss, so the graph's colours from the palette are here (AID-023).
 TEXT, MUTED, LINE = "#e8eaf0", "#8b93a7", "#2a2e38"
 LINE_COLORS = ("#7c8cff", "#ffb547", TEXT, MUTED)  # accent, amber, text, muted, largest week total first
@@ -119,6 +121,14 @@ def project_label(folder: str, cwd: str | None, short: bool = False) -> str:
     return (PureWindowsPath(cwd).name or cwd) if short else cwd
 
 
+def filter_label(label: str) -> str:
+    """A value as a filter lists it. One that is "All", or starts with a quote mark, is quoted with its quote marks
+    doubled, as in CSV, so no value reads as the wildcard All or as another value (PR #16 reviews 1 and 2)."""
+    if label == "All" or label.startswith('"'):
+        return '"' + label.replace('"', '""') + '"'
+    return label
+
+
 def day_label(moment: datetime) -> str:
     """The local date, as "Dec 8"."""
     at = moment.astimezone()
@@ -149,6 +159,24 @@ def week_lines(rows: list, weeks_back: int, group: str) -> list[tuple[str, list[
             lines.setdefault(group_label(group, *keys), [0] * 7)[day - first] += total
     drawn = [(name, points) for name, points in lines.items() if any(points)]
     return sorted(drawn, key=lambda line: (-sum(line[1]), line[0]))
+
+
+def project_days(rows: list, chosen: tuple[str | None, str | None, str | None]) -> list:
+    """The Projects tab's rows from the store.tokens_by_day rows whose model, effort, and harness are the chosen ones
+    (None matches any): per project, its folder, cwd, five sums, and (day, five sums) for each day, newest first.
+    Largest total first, then by folder, as store.tokens_by_project. A project or day with no matching tokens is left
+    out (AID-030, AID-031)."""
+    projects: dict[str, tuple[str | None, list[int], dict[date, list[int]]]] = {}
+    for day, model, effort, harness, folder, cwd, *sums in rows:
+        if sums[4] == 0:  # a row of zero counts is stored but holds no token (AID-031); counts are never negative
+            continue
+        if any(want is not None and want != key for want, key in zip(chosen, (model, effort, harness))):
+            continue
+        _, total, days = projects.setdefault(folder, (cwd, [0] * 5, {}))
+        for counts in (total, days.setdefault(day, [0] * 5)):
+            counts[:] = [a + b for a, b in zip(counts, sums)]
+    shown = [(folder, cwd, total, sorted(days.items(), reverse=True)) for folder, (cwd, total, days) in projects.items()]
+    return sorted(shown, key=lambda project: (-project[2][4], project[0]))
 
 
 def oldest_week(rows: list) -> int:
@@ -269,43 +297,78 @@ def top_projects_card() -> tuple[QFrame, Show]:
     return card, show
 
 
-def new_table(name: str, headers: tuple[str, ...]) -> QTableWidget:
-    table = QTableWidget(0, len(headers), accessibleName=name)
-    table.setHorizontalHeaderLabels(headers)
-    table.verticalHeader().hide()
-    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    header = table.horizontalHeader()
-    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    return table
+class ProjectTree(QTreeWidget):
+    """The Projects tab's table: a row per project, which a click or Enter opens into a row per day and closes again.
+    Right and Left open and close it too; those come from Qt (AID-029)."""
+
+    def __init__(self):
+        super().__init__(accessibleName="Projects")
+        self.setHeaderLabels(["Project", *COLUMNS])
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)  # as the table it replaced
+        self.setExpandsOnDoubleClick(False)  # a click opens or closes, so a double click would do both
+        self.itemClicked.connect(self.toggle)
+        header = self.header()
+        header.setStretchLastSection(False)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)  # as the table's headers
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+
+    def toggle(self, item: QTreeWidgetItem) -> None:
+        if item.parent() is None:  # a project; a day row has nothing to open
+            item.setExpanded(not item.isExpanded())
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.currentItem() is not None:
+            self.toggle(self.currentItem())
+        else:
+            super().keyPressEvent(event)
 
 
-def fill_table(table: QTableWidget, rows: list[tuple[str, list[str]]]) -> None:
-    """Replace the rows, given as (key, cells). Selected rows stay selected by key (a project's archive folder)
-    wherever they move and whatever their text becomes; keys that are gone drop out of the selection. The
-    current cell, where the arrow keys move from, follows its key the same way."""
-    selected = table.selectionModel().selectedRows()
-    keep = {table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole) for index in selected}
-    current = table.currentIndex()
-    current_key = table.item(current.row(), 0).data(Qt.ItemDataRole.UserRole) if current.isValid() else None
-    new_current = QModelIndex()
-    table.clearSelection()
-    table.setRowCount(len(rows))
-    for row, (key, cells) in enumerate(rows):
-        for column, text in enumerate(cells):
-            item = QTableWidgetItem(text)
-            if column:  # numbers line up on the right
-                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            else:
-                item.setData(Qt.ItemDataRole.UserRole, key)
-            table.setItem(row, column, item)
-        if key in keep:
-            flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
-            table.selectionModel().select(table.model().index(row, 0), flags)
+def tree_items(tree: QTreeWidget) -> Iterator[QTreeWidgetItem]:
+    """Every row: each project, then its days."""
+    for index in range(tree.topLevelItemCount()):
+        project = tree.topLevelItem(index)
+        yield project
+        yield from (project.child(row) for row in range(project.childCount()))
+
+
+def tree_key(item: QTreeWidgetItem) -> tuple[str, str | None]:
+    """A row's key: its project's archive folder, and a day row's date too."""
+    parent = item.parent()
+    if parent is None:
+        return item.data(0, Qt.ItemDataRole.UserRole), None
+    return parent.data(0, Qt.ItemDataRole.UserRole), item.text(0)
+
+
+def tree_row(parent: QTreeWidget | QTreeWidgetItem, label: str, sums: list[int]) -> QTreeWidgetItem:
+    item = QTreeWidgetItem(parent, [label, *(f"{n:,}" for n in sums)])
+    for column in range(1, item.columnCount()):  # numbers line up on the right
+        item.setTextAlignment(column, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    return item
+
+
+def fill_tree(tree: QTreeWidget, projects: list) -> None:
+    """Replace the rows with project_days' projects. Open projects, selected rows, and the current row stay by key
+    wherever they move and whatever their text becomes; keys that are gone drop out (AID-029). The current row is
+    where the arrow keys move from."""
+    expanded = {tree_key(item) for item in tree_items(tree) if item.isExpanded()}
+    selected = {tree_key(item) for item in tree.selectedItems()}
+    current = tree.currentItem()
+    current_key, column = (tree_key(current), tree.currentColumn()) if current is not None else (None, 0)
+    tree.clear()
+    for folder, cwd, sums, days in projects:
+        project = tree_row(tree, project_label(folder, cwd), sums)
+        project.setData(0, Qt.ItemDataRole.UserRole, folder)
+        for day, day_sums in days:
+            tree_row(project, day.isoformat(), day_sums)
+    for item in tree_items(tree):
+        key = tree_key(item)
+        if key in expanded:
+            item.setExpanded(True)
+        if key in selected:
+            item.setSelected(True)
         if key == current_key:
-            new_current = table.model().index(row, current.column())
-    table.selectionModel().setCurrentIndex(new_current, QItemSelectionModel.SelectionFlag.NoUpdate)
+            tree.setCurrentItem(item, column, QItemSelectionModel.SelectionFlag.NoUpdate)
 
 
 def new_page() -> tuple[QWidget, QGridLayout]:
@@ -432,19 +495,49 @@ def tokens_page() -> tuple[QWidget, list[Show]]:
 
 
 def projects_page() -> tuple[QWidget, list[Show]]:
+    """A row per project that opens into a row per day, narrowed by the Model, Effort, and Harness filters. The rows
+    come with each refresh, so a filter change only redraws (AID-028, AID-030)."""
     page, grid = new_page()
+    # Tab focus only, as the graph's Group by list.
+    filters = [QComboBox(accessibleName=name, focusPolicy=Qt.FocusPolicy.TabFocus) for name in FILTERS]
+    controls = QHBoxLayout()
+    for name, box in zip(FILTERS, filters):
+        controls.addWidget(QLabel(name, objectName="muted"))
+        controls.addWidget(box)
+    controls.addStretch()
     empty = QLabel(objectName="muted")
-    table = new_table("Projects", ("Project", *COLUMNS))
-    grid.addWidget(empty, 0, 0)
-    grid.addWidget(table, 1, 0, 1, 2)
+    top = QVBoxLayout()
+    top.addLayout(controls)
+    top.addWidget(empty)
+    tree = ProjectTree()
+    grid.addLayout(top, 0, 0, 1, 2)
+    grid.addWidget(tree, 1, 0, 1, 2)
+    rows = []  # the shown refresh's store.tokens_by_day rows
+
+    def draw() -> None:
+        chosen = tuple(box.currentData() for box in filters)
+        projects = project_days(rows, chosen)
+        filtered = any(value is not None for value in chosen)
+        set_text(empty, "" if projects else NO_MATCH if filtered else NO_TOKENS)
+        tree.setVisible(bool(projects))
+        fill_tree(tree, projects)
 
     def show(refresh: Refresh | None, now: datetime) -> None:
-        projects = refresh.by_project if refresh else []
-        set_text(empty, "" if projects else NO_TOKENS)
-        table.setVisible(bool(projects))
-        rows = [(folder, [project_label(folder, cwd), *(f"{n:,}" for n in sums)]) for folder, cwd, *sums in projects]
-        fill_table(table, rows)
+        nonlocal rows
+        rows = refresh.by_day if refresh else []
+        for index, box in enumerate(filters):
+            chosen = box.currentData()
+            with QSignalBlocker(box):  # one redraw below, not one per change
+                box.clear()
+                box.addItem("All")  # no data: matches every row
+                for value in sorted({row[1 + index] for row in rows if row[-1] > 0}):  # values with tokens (AID-031)
+                    label = HARNESSES.get(value, value) if FILTERS[index] == "Harness" else value
+                    box.addItem(filter_label(label), value)  # the data stays the value, for matching
+                box.setCurrentIndex(max(box.findData(chosen), 0))  # a value that is gone goes back to All
+        draw()
 
+    for box in filters:
+        box.currentIndexChanged.connect(lambda _: draw())
     return page, [show]
 
 

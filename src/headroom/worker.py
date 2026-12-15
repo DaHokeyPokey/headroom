@@ -29,6 +29,7 @@ class Refresh(NamedTuple):
     refreshed_at: datetime | None  # UTC; the token cards' last-updated time (D-030), None before a good token read
     totals: tuple[int, int, int, int, int]  # as store.token_totals
     by_slice: tuple[datetime, list]  # (anchor, rows): store.tokens_by_slice from that anchor, always read together
+    by_day: list  # as store.tokens_by_day; the Projects tab filters it in memory (AID-028)
     by_project: list  # as store.tokens_by_project
     limits: dict[str, LimitReading | None]
     limit_file_state: str  # LimitTracker.file_state
@@ -62,7 +63,7 @@ class RefreshWorker(QObject):
         self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
         self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
-        self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by project)
+        self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by day, by project)
 
     @Slot()
     def start(self) -> None:
@@ -140,16 +141,19 @@ class RefreshWorker(QObject):
                     datetime.now(UTC),
                     store.token_totals(con),
                     (anchor, store.tokens_by_slice(con, anchor)),
+                    store.tokens_by_day(con),
                     store.tokens_by_project(con),
                 )
             except Exception as exc:  # as above: the last good token read stays
                 log.error("Archive refresh failed: %s", type(exc).__name__)
                 archive_error = type(exc).__name__
-        refreshed_at, totals, by_slice, by_project = self._tokens or (None, (0, 0, 0, 0, 0), (anchor, []), [])
+        no_tokens = (None, (0, 0, 0, 0, 0), (anchor, []), [], [])
+        refreshed_at, totals, by_slice, by_day, by_project = self._tokens or no_tokens
         return Refresh(
             refreshed_at=refreshed_at,
             totals=totals,
             by_slice=by_slice,
+            by_day=by_day,
             by_project=by_project,
             limits=limits,
             limit_file_state=self._limits.file_state,

@@ -64,9 +64,13 @@ To look at the pages without touching your real data, point `USERPROFILE` and `L
 
 The Tokens page shows the all-time token totals and a line graph of tokens per day across one weekly limit window: the 7 days ending at Claude's weekly limit reset, so it lines up with the Weekly usage card. Each day is the 24 hours that start at the reset's time of day, and its total counts input, output, cache read, and cache write tokens, like the total card. Group by draws one line per model and effort (the default), per harness (Claude Code or Pi), or per project, with the largest total first. Previous week and Next week step one week at a time, back to the week of the first token and forward to the current window. Before the app has a weekly limit reading, the graph shows the 7 days ending now. When the last weekly reset has passed with no new reading, the graph moves it forward by whole weeks. When an archive refresh fails, the graph keeps its last good week. In both cases its week can differ from the Weekly usage card.
 
+## Projects page
+
+The Projects page shows each project with tokens and its all-time input, output, cache write, cache read, and total tokens, largest total first. Click a project to open it into one row per local calendar day with tokens, newest first, and click it again to close it. Model, Effort, and Harness narrow every row and total to the tokens that match all three. Each lists All and every value that has tokens, and goes back to All when a refresh no longer has its value.
+
 ## Keyboard
 
-Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch tabs. On the Tokens page, press Tab again to reach Group by, where the Up and Down arrow keys change the grouping, then the week buttons, which Space presses, then the graph, whose name gives its week and grouping. On the Projects page, press Tab again to move into the table and use the Up and Down arrow keys to move through its rows. A mouse click clears the focus outline.
+Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch tabs. On the Tokens page, press Tab again to reach Group by, where the Up and Down arrow keys change the grouping, then the week buttons, which Space presses, then the graph, whose name gives its week and grouping. On the Projects page, press Tab again to reach Model, Effort, and Harness, where the Up and Down arrow keys change the filter, then the table, where the Up and Down arrow keys move through its rows. Right opens a project into its days and Left closes it, Enter does either, and Left on a day goes back to its project. A mouse click clears the focus outline.
 
 ## Privacy
 

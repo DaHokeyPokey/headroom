@@ -2,7 +2,7 @@
 
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -95,6 +95,7 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.token_totals(self.con), (2 * big, big, big, big, 5 * big))
         self.assertEqual(store.tokens_by_project(self.con)[0][-1], 5 * big)
         self.assertEqual(store.tokens_by_slice(self.con, T0)[0][-1], 5 * big)
+        self.assertEqual(store.tokens_by_day(self.con)[0][-1], 5 * big)
 
     def test_empty_store_totals_are_zero(self):
         store.add_token_rows(self.con, [])
@@ -136,6 +137,73 @@ class StoreTest(unittest.TestCase):
                 (0, "claude-test", "xhigh", "claude-code", "D--made-up", None, 10),
             ],
         )
+
+    def test_day_totals_use_the_local_day_by_model_effort_harness_and_project(self):
+        # AID-028: the Projects tab's day rows, with every key its filters use.
+        self.con.execute("SET TimeZone = 'America/Chicago'")
+        store.add_token_rows(
+            self.con,
+            [
+                row(msg="msg_1", ts="2026-11-11T03:00:00Z"),  # 21:00 on Nov 10 in Chicago
+                row(msg="msg_2", ts="2026-11-11T18:00:00Z", project="D--Projects-a"),
+                row(msg="msg_3", ts="2026-11-11T19:00:00Z", project="D--Projects-a", tokens=(10, 20, 30, 40)),
+                row(msg="msg_4", ts="2026-11-11T18:00:00Z")._replace(model="other", harness="pi", effort="high"),
+            ],
+        )
+        store.save_project_cwd(self.con, "D--Projects-a", "D:\\Projects\\a")
+
+        self.assertEqual(
+            store.tokens_by_day(self.con),
+            [
+                (date(2026, 11, 10), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10),
+                (date(2026, 11, 11), "claude-test", "xhigh", "claude-code", "D--Projects-a", "D:\\Projects\\a",
+                 11, 22, 33, 44, 110),
+                (date(2026, 11, 11), "other", "high", "pi", "D--made-up", None, 1, 2, 3, 4, 10),
+            ],
+        )
+
+    def test_a_day_past_9999_in_local_time_is_left_out_of_the_day_rows(self):
+        # PR #16 review 1: sessions._utc takes times up to 9999-12-31 UTC, which in Tokyo is a day in year 10000.
+        # Python's date stops at 9999, so DuckDB returned that day as the text '10000-01-01' among the dates.
+        self.con.execute("SET TimeZone = 'Asia/Tokyo'")
+        store.add_token_rows(
+            self.con,
+            [
+                row(),
+                row(msg="msg_2", ts="9999-12-31T12:00:00+00:00"),  # 21:00 on 9999-12-31 in Tokyo: the last day kept
+                row(msg="msg_3", ts="9999-12-31T23:30:00+00:00"),  # 08:30 on 10000-01-01 in Tokyo
+            ],
+        )
+
+        self.assertEqual(
+            store.tokens_by_day(self.con),
+            [
+                (date(2026, 11, 11), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10),
+                (date(9999, 12, 31), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10),
+            ],
+        )
+        self.assertEqual(store.token_totals(self.con), (3, 6, 9, 12, 30))  # only the day rows leave it out
+
+    def test_a_day_before_year_1_in_local_time_is_left_out_of_the_day_rows(self):
+        # PR #16 review 2: the earliest time sessions._utc takes is in year 1 UTC, so west of UTC its day is in year 0.
+        self.con.execute("SET TimeZone = 'America/New_York'")
+        store.add_token_rows(
+            self.con,
+            [
+                row(),
+                row(msg="msg_2", ts="0001-01-01T12:00:00+00:00"),  # 0001-01-01 morning in New York: the first day kept
+                row(msg="msg_3", ts="0001-01-01T00:30:00+00:00"),  # evening on 0000-12-31 in New York
+            ],
+        )
+
+        self.assertEqual(
+            store.tokens_by_day(self.con),
+            [
+                (date(1, 1, 1), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10),
+                (date(2026, 11, 11), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10),
+            ],
+        )
+        self.assertEqual(store.token_totals(self.con), (3, 6, 9, 12, 30))  # only the day rows leave it out
 
     def test_project_totals_add_up_and_show_only_matching_cwd(self):
         store.add_token_rows(

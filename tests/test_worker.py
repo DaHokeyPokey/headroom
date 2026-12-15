@@ -112,6 +112,11 @@ class RefreshWorkerTest(unittest.TestCase):
         # before it, so in slice -6. WeekEndTest covers a reset that has passed.
         rows = [(-6, "claude-test", "unknown", "claude-code", PROJECT, "D:\\made\\up", 200)]
         self.assertEqual(result.by_slice, (GOOD["seven_day"].resets_at, rows))
+        # AID-028: the Projects tab's rows, by the lines' local calendar day.
+        day = datetime(2026, 11, 11, 10, tzinfo=UTC).astimezone().date()
+        self.assertEqual(
+            result.by_day, [(day, "claude-test", "unknown", "claude-code", PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)]
+        )
         self.assertEqual(result.limits, GOOD)
         self.assertEqual(result.limit_file_state, "found")
         self.assertEqual(result.format_problems, 0)
@@ -348,7 +353,7 @@ class RefreshWorkerTest(unittest.TestCase):
             self.worker.run_cycle()
 
         self.assertEqual(self.archive_errors(), ["OSError"])
-        self.assertEqual(self.results[-1][:4], self.results[0][:4])  # token pages keep the last good data and time
+        self.assertEqual(self.results[-1][:5], self.results[0][:5])  # token pages keep the last good data and time
 
     def test_limits_are_read_when_the_archive_refresh_fails(self):
         # PR #3 review 4: an archive error stopped the limit cards updating until the archive was whole again.
@@ -370,6 +375,30 @@ class RefreshWorkerTest(unittest.TestCase):
         # The token cards keep the last good totals and their time, and the graph its rows with their anchor.
         self.assertEqual((second.refreshed_at, second.totals), (first.refreshed_at, first.totals))
         self.assertEqual(second.by_slice, first.by_slice)
+        self.assertEqual((second.by_day, second.by_project), (first.by_day, first.by_project))
+
+    def test_a_failed_day_query_keeps_the_whole_last_token_read_and_the_next_refresh_recovers(self):
+        # PR #16 review 1: the token queries are kept as one read, so no page shows totals from two refreshes.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))  # the totals change
+
+        with mock.patch.object(worker_module.store, "tokens_by_day", side_effect=RuntimeError(SECRET)):
+            with self.assertLogs("headroom", level="ERROR") as logs:
+                self.worker.run_cycle()
+        self.worker.run_cycle()
+
+        self.assertEqual(self.failures, [])
+        first, failed, recovered = self.results
+        self.assertEqual(failed.archive_error, "RuntimeError")
+        self.assertNotIn(SECRET, "\n".join(logs.output))
+        # Time, totals, slices, days, and projects, all from the last good read.
+        self.assertEqual(failed[:5], first[:5])
+        self.assertEqual(first.totals, (10, 20, 30, 40, 100))
+        self.assertIsNone(recovered.archive_error)
+        self.assertEqual(recovered.totals, (20, 40, 60, 80, 200))
+        self.assertEqual([row[-1] for row in recovered.by_day], [200])
+        self.assertEqual(recovered.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
 
     def test_a_failed_limit_read_still_copies_and_reads_the_sessions(self):
         # Claude Code deletes its old session files, so a failing limit read must not stop the copy (AID-022).
@@ -400,6 +429,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIsNone(result.refreshed_at)
         self.assertEqual(result.by_project, [])
         self.assertEqual(result.by_slice[1], [])
+        self.assertEqual(result.by_day, [])
 
     def test_an_incomplete_copy_is_reported_and_what_was_copied_is_still_read(self):
         # PR #3 review 4: a refresh after an incomplete copy looked whole, so totals fell behind with no warning.
@@ -528,7 +558,7 @@ class RefreshWorkerTest(unittest.TestCase):
             self.worker.run_cycle()
 
         self.assertEqual(self.archive_errors(), ["PermissionError"])
-        self.assertEqual(self.results[-1][:4], self.results[0][:4])  # token pages keep the last good data and time
+        self.assertEqual(self.results[-1][:5], self.results[0][:5])  # token pages keep the last good data and time
 
     def test_an_archive_below_a_linked_app_folder_is_not_read(self):
         # PR #3 review: the scanner gets the copier's root checks, so it never reads through a linked app folder.
