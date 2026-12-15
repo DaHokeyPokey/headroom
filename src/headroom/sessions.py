@@ -2,6 +2,7 @@
 
 import json
 import logging
+import ntpath
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -20,7 +21,9 @@ PI_USAGE_FIELDS = ("input", "output", "cacheWrite", "cacheRead")  # Pi's reasoni
 # 2: requestRef stands in for a missing requestId (D-047).
 # 3: a file whose counted last line has no newline is saved with no digest (D-050, D-051).
 # 4: rows carry harness and effort, and Pi files under pi/ are read (D-067, D-068).
-READ_RULES = 4
+# 5: a row's project is the key of its real folder's path, not the name Claude Code gives the folder (D-075 to
+#    D-077).
+READ_RULES = 5
 
 
 class TokenRow(NamedTuple):
@@ -48,8 +51,10 @@ class SessionFile(NamedTuple):
 
 
 def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
-    """Read one archived session file. Subagent files count under their session's project (D-025)."""
-    project = project_name(path.relative_to(archive_root).parts[0])
+    """Read one archived session file. Subagent files count under their session's project (D-025). The rows' project
+    is the key of the file's recorded cwd, or with none, its archive folder's name; the worker then moves a file with
+    none to the one cwd its folder's other files record, if they agree (D-076)."""
+    folder = project_name(path.relative_to(archive_root).parts[0])
     rows: dict[tuple[str, str], TokenRow] = {}
     problems = 0
     cwd = None
@@ -58,24 +63,40 @@ def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
         if entry is None:
             problems += 1
             continue
-        if cwd is None and _storable(entry.get("cwd")) and project_folder_name(entry["cwd"]) == project:
-            cwd = entry["cwd"]  # the project's own folder; later lines can be in a subfolder
+        if cwd is None and _recorded(entry, folder):
+            cwd = entry["cwd"]
         message = entry.get("message")
         if entry.get("type") != "assistant" or (isinstance(message, dict) and message.get("model") == "<synthetic>"):
             continue  # Claude Code's own placeholder replies carry no tokens and no request ID
-        row = _token_row(entry, project)
+        row = _token_row(entry, folder)
         if row is None:
             problems += 1
             continue
         open_row = open_row or not complete
         _keep(rows, row)
+    if cwd is not None:  # every row of a file has one project, so _keep's choices stand
+        rows = {key: row._replace(project=project_key(cwd)) for key, row in rows.items()}
     return _session_file(path, rows, problems, cwd, open_row)
+
+
+def recorded_cwd(archive_root: Path, path: Path, size: int) -> str | None:
+    """The cwd read_token_rows finds in the file's first size bytes, read only as far as that line (AID-037)."""
+    folder = project_name(path.relative_to(archive_root).parts[0])
+    return next((entry["cwd"] for entry, _ in _entries(path, size) if _recorded(entry, folder)), None)
+
+
+def _recorded(entry: dict | None, folder: str) -> bool:
+    """True when the line records the project's own folder, the one Claude Code named the archive folder after.
+    Later lines can be in a subfolder. Letter case is ignored: on Windows, a folder's sessions land in its project
+    folder even when that was first named from the path in another letter case (D-077, AID-041)."""
+    cwd = entry.get("cwd") if entry is not None else None
+    return _storable(cwd) and project_folder_name(cwd).lower() == folder.lower()
 
 
 def read_pi_rows(path: Path) -> SessionFile:
     """Read one archived Pi Agent session file (AID-014). Its header line gives the session ID and working folder,
-    and the project is named after that folder as Claude Code names it, so both tools' sessions in one folder are one
-    project. The header's folder is the file's cwd."""
+    which is the file's cwd, and the project is that folder's key, as for Claude Code, so both tools' sessions in one
+    folder are one project."""
     rows: dict[tuple[str, str], TokenRow] = {}
     problems = 0
     header = None  # (session ID, cwd) from the first usable session line
@@ -102,11 +123,15 @@ def read_pi_rows(path: Path) -> SessionFile:
     return _session_file(path, rows, problems, header and header[1], open_row)
 
 
-def _entries(path: Path) -> Iterator[tuple[dict | None, bool]]:
+def _entries(path: Path, size: int | None = None) -> Iterator[tuple[dict | None, bool]]:
     """Each line's JSON object, or None when the line fails the format check, and whether the line ended with a
-    newline. Blank lines are skipped."""
+    newline. Blank lines are skipped. Given a size, only the file's first size bytes are read."""
     with open(path, "rb") as f:
         for raw in f:
+            if size is not None:
+                if size <= 0:
+                    break
+                raw, size = raw[:size], size - len(raw)
             # Only the last line can lack a newline. Cut off mid-write (even mid-character), it is skipped without
             # counting and read in full after the next archive copy (CSC-004). A complete one decodes and is kept.
             complete = raw.endswith(b"\n")
@@ -176,7 +201,7 @@ def _pi_row(entry: dict, header: tuple[str, str] | None) -> TokenRow | None:
         return None
     session_id, cwd = header
     effort = message.get("thinkingLevel") if _storable(message.get("thinkingLevel")) else "unknown"
-    return TokenRow(entry_id, timestamp, when, session_id, project_folder_name(cwd), model, *tokens, "pi", effort)
+    return TokenRow(entry_id, timestamp, when, session_id, project_key(cwd), model, *tokens, "pi", effort)
 
 
 def _counts(tokens: tuple) -> bool:
@@ -218,13 +243,19 @@ def _storable(value: object) -> bool:
     return True
 
 
+def project_key(cwd: str) -> str:
+    """A project's key: its folder's path in lower case, with "/" read as "\\", as Windows compares paths. So one
+    folder in any letter case is one project, and folders Claude Code gives one name are two (D-077, AID-035)."""
+    return ntpath.normcase(cwd)
+
+
 def project_folder_name(cwd: str) -> str:
     """The folder name Claude Code gives a project: its path with every non-alphanumeric character turned into "-".
-    As a project name, its drive letter is in upper case (AID-019)."""
+    Its drive letter is in upper case (AID-019), as project_name gives it."""
     return project_name(re.sub(r"[^A-Za-z0-9]", "-", cwd))
 
 
 def project_name(folder: str) -> str:
-    """A project folder name with its drive letter in upper case, so d:\\x and D:\\x, one folder on Windows, are one
-    project (AID-019). The archive keeps Claude Code's own folder names."""
+    """A project folder name with its drive letter in upper case, so d--x and D--x match (AID-019). It names the
+    project of a file with no recorded cwd (D-076). The archive keeps Claude Code's own folder names."""
     return folder[0].upper() + folder[1:] if re.match(r"[a-z]--", folder) else folder

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import duckdb
 
-from headroom.sessions import TokenRow, project_folder_name
+from headroom.sessions import TokenRow, project_key
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS token_usage (
@@ -41,8 +41,8 @@ CREATE TABLE IF NOT EXISTS limit_snapshot (
     id BIGINT PRIMARY KEY DEFAULT nextval('limit_snapshot_order')
 );
 CREATE TABLE IF NOT EXISTS project (
-    project VARCHAR PRIMARY KEY,
-    cwd VARCHAR NOT NULL
+    project VARCHAR PRIMARY KEY,  -- sessions.project_key of the cwd (AID-035)
+    cwd VARCHAR NOT NULL  -- the path as recorded last, for its label (D-077)
 );
 -- Archived files already read, so a restart reads only new or changed ones (D-048).
 CREATE TABLE IF NOT EXISTS archived_file (
@@ -149,17 +149,18 @@ def tokens_by_day(
 
 
 def tokens_by_project(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str | None, int, int, int, int, int]]:
-    """Per project, largest first: folder name, its cwd if known, then the same five sums."""
+    """Per project, largest first, then by key: its key, its cwd if known, then the same five sums."""
     return con.execute(
         f"SELECT t.project, p.cwd, {SUMS} FROM token_usage t LEFT JOIN project p ON p.project = t.project"
         " GROUP BY t.project, p.cwd ORDER BY 7 DESC, t.project"
     ).fetchall()
 
 
-def save_project_cwd(con: duckdb.DuckDBPyConnection, project: str, cwd: str | None) -> None:
-    """Keep the project's real path, but only when it is the folder Claude Code named the project after (CSC-006)."""
-    if cwd and project_folder_name(cwd) == project:
-        con.execute("INSERT OR REPLACE INTO project VALUES (?, ?)", [project, cwd])
+def save_project_cwd(con: duckdb.DuckDBPyConnection, cwd: str | None) -> None:
+    """Keep a file's recorded cwd as its project's path. A later one for the same project replaces it, so the label
+    is the path as recorded last (D-077, AID-036)."""
+    if cwd:
+        con.execute("INSERT OR REPLACE INTO project VALUES (?, ?)", [project_key(cwd), cwd])
 
 
 def read_files(con: duckdb.DuckDBPyConnection) -> dict[str, tuple[int, int, int, int, str | None]]:
@@ -178,11 +179,12 @@ def save_read_file(
 
 
 def clear_token_rows(con: duckdb.DuckDBPyConnection) -> None:
-    """Forget every token row and read file, so the whole archive is read again (D-049). Project paths and limit
-    history stay: the archive cannot rebuild limit history. The worker calls it inside the refresh's transaction,
-    so the clear and the new rows commit together (D-050)."""
+    """Forget every token row, read file, and project path, so the whole archive is read again (D-049) and every
+    path comes from it under the rules that key the rows (D-075). Limit history stays: the archive cannot rebuild it.
+    The worker calls it inside the refresh's transaction, so the clear and the new rows commit together (D-050)."""
     con.execute("DELETE FROM token_usage")
     con.execute("DELETE FROM archived_file")
+    con.execute("DELETE FROM project")
 
 
 def add_limit_reading(

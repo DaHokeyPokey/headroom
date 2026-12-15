@@ -9,7 +9,7 @@ Headroom is a personal Windows desktop app for tracking Claude usage. It shows 5
 
 ## Status
 
-Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its Claude Code token totals match a separate count. Pi Agent's totals, harness, and effort are not yet checked on real data. Two folders whose paths differ only in punctuation, such as `D:\work\app` and `D:\work-app`, count as one project, the same way Claude Code names its own project folders. Version 0.1.0, released before the app was named Headroom, is on the [Releases page](https://github.com/DaHokeyPokey/headroom/releases).
+Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its Claude Code token totals match a separate count. Pi Agent's totals, harness, and effort are not yet checked on real data. Version 0.1.0, released before the app was named Headroom, is on the [Releases page](https://github.com/DaHokeyPokey/headroom/releases).
 
 ## Requirements
 
@@ -67,6 +67,10 @@ The Tokens page shows the all-time token totals and a line graph of tokens per d
 ## Projects page
 
 The Projects page shows each project with tokens and its all-time input, output, cache write, cache read, and total tokens, largest total first. Click a project to open it into one row per local calendar day with tokens, newest first, and click it again to close it. Model, Effort, and Harness narrow every row and total to the tokens that match all three. Each lists All and every value that has tokens, and goes back to All when a refresh no longer has its value.
+
+A project is one real folder: the working folder that Claude Code records in a session file's lines, or that Pi Agent records in its session header. Paths are compared ignoring letter case, as Windows does, so `D:\Work\App` and `d:\work\app` are one project, named by the path as most recently recorded. Folders that Claude Code gives the same project folder name, such as `D:\work\app` and `D:\work-app`, are two projects. The Tokens page's project lines and the Home page's top projects use the same projects.
+
+A Claude Code session file that records no working folder still counts. When every other file in its Claude Code project folder that records a working folder records the same one, it counts under that folder. Otherwise, when they record different folders or none, it counts as a project of its own, named after the Claude Code project folder, such as `D--work-app`.
 
 ## Keyboard
 

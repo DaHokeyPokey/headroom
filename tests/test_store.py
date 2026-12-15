@@ -120,19 +120,19 @@ class StoreTest(unittest.TestCase):
                 row(msg="msg_1", ts="2026-11-15T12:59:59.999Z"),  # the last moment of slice -2
                 row(msg="msg_2", ts="2026-11-15T13:00:00Z"),  # the first moment of slice -1
                 row(msg="msg_3", ts="2026-11-16T12:59:59.999Z", tokens=(5, 5, 5, 5)),  # the last moment of -1
-                row(msg="msg_4", ts="2026-11-16T03:00:00Z", project="D--Projects-a"),
+                row(msg="msg_4", ts="2026-11-16T03:00:00Z", project="d:\\projects\\a"),
                 row(msg="msg_5", ts="2026-11-16T03:00:00Z")._replace(model="other", harness="pi", effort="high"),
                 row(msg="msg_6", ts="2026-11-16T13:00:00Z"),  # the first moment of slice 0
             ],
         )
-        store.save_project_cwd(self.con, "D--Projects-a", "D:\\Projects\\a")
+        store.save_project_cwd(self.con, "D:\\Projects\\a")
 
         self.assertEqual(
             store.tokens_by_slice(self.con, anchor),
             [
                 (-2, "claude-test", "xhigh", "claude-code", "D--made-up", None, 10),
-                (-1, "claude-test", "xhigh", "claude-code", "D--Projects-a", "D:\\Projects\\a", 10),
                 (-1, "claude-test", "xhigh", "claude-code", "D--made-up", None, 30),
+                (-1, "claude-test", "xhigh", "claude-code", "d:\\projects\\a", "D:\\Projects\\a", 10),
                 (-1, "other", "high", "pi", "D--made-up", None, 10),
                 (0, "claude-test", "xhigh", "claude-code", "D--made-up", None, 10),
             ],
@@ -145,18 +145,18 @@ class StoreTest(unittest.TestCase):
             self.con,
             [
                 row(msg="msg_1", ts="2026-11-11T03:00:00Z"),  # 21:00 on Nov 10 in Chicago
-                row(msg="msg_2", ts="2026-11-11T18:00:00Z", project="D--Projects-a"),
-                row(msg="msg_3", ts="2026-11-11T19:00:00Z", project="D--Projects-a", tokens=(10, 20, 30, 40)),
+                row(msg="msg_2", ts="2026-11-11T18:00:00Z", project="d:\\projects\\a"),
+                row(msg="msg_3", ts="2026-11-11T19:00:00Z", project="d:\\projects\\a", tokens=(10, 20, 30, 40)),
                 row(msg="msg_4", ts="2026-11-11T18:00:00Z")._replace(model="other", harness="pi", effort="high"),
             ],
         )
-        store.save_project_cwd(self.con, "D--Projects-a", "D:\\Projects\\a")
+        store.save_project_cwd(self.con, "D:\\Projects\\a")
 
         self.assertEqual(
             store.tokens_by_day(self.con),
             [
                 (date(2026, 11, 10), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10),
-                (date(2026, 11, 11), "claude-test", "xhigh", "claude-code", "D--Projects-a", "D:\\Projects\\a",
+                (date(2026, 11, 11), "claude-test", "xhigh", "claude-code", "d:\\projects\\a", "D:\\Projects\\a",
                  11, 22, 33, 44, 110),
                 (date(2026, 11, 11), "other", "high", "pi", "D--made-up", None, 1, 2, 3, 4, 10),
             ],
@@ -205,23 +205,24 @@ class StoreTest(unittest.TestCase):
         )
         self.assertEqual(store.token_totals(self.con), (3, 6, 9, 12, 30))  # only the day rows leave it out
 
-    def test_project_totals_add_up_and_show_only_matching_cwd(self):
+    def test_project_totals_add_up_and_show_each_projects_latest_path(self):
+        # D-077, AID-035: a project's key is its path in one letter case; its label is the path as saved last.
         store.add_token_rows(
             self.con,
-            [row(project="D--Projects-a"), row(msg="msg_2", project="D--Projects-b", tokens=(5, 5, 5, 5))],
+            [row(project="d:\\projects\\a"), row(msg="msg_2", project="D--Projects-b", tokens=(5, 5, 5, 5))],
         )
-        store.save_project_cwd(self.con, "D--Projects-a", "D:\\Projects\\a")
-        store.save_project_cwd(self.con, "D--Projects-a", "D:\\Projects\\a")  # saving again is fine
-        store.save_project_cwd(self.con, "D--Projects-b", "D:\\Projects\\b\\sub")  # a subfolder: ignored
-        store.save_project_cwd(self.con, "D--Projects-b", None)
+        store.save_project_cwd(self.con, "d:\\projects\\A")
+        store.save_project_cwd(self.con, "D:/Projects/a")  # the same folder, saved again: its label follows
+        store.save_project_cwd(self.con, None)
 
         by_project = store.tokens_by_project(self.con)
 
         self.assertEqual(
             by_project,
-            [("D--Projects-b", None, 5, 5, 5, 5, 20), ("D--Projects-a", "D:\\Projects\\a", 1, 2, 3, 4, 10)],
+            [("D--Projects-b", None, 5, 5, 5, 5, 20), ("d:\\projects\\a", "D:/Projects/a", 1, 2, 3, 4, 10)],
         )
         self.assertEqual(sum(p[-1] for p in by_project), store.token_totals(self.con)[-1])
+        self.assertEqual(self.con.execute("SELECT count(*) FROM project").fetchone(), (1,))
 
     def test_latest_limit_reading_per_window(self):
         self.assertIsNone(store.latest_limit_reading(self.con, "five_hour"))
@@ -271,10 +272,11 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.token_totals(self.con)[-1], 10)
         self.assertIsNotNone(store.latest_limit_reading(self.con, "seven_day"))
 
-    def test_clearing_token_rows_keeps_limit_history_and_project_paths(self):
-        # D-049: a rebuild forgets the token rows and read files, which the archive can rebuild, and nothing else.
+    def test_clearing_token_rows_keeps_limit_history_and_forgets_project_paths(self):
+        # D-049, D-075: a rebuild forgets the token rows, read files, and project paths, which the archive rebuilds,
+        # and nothing else, so every project path comes from the archive under the rules that key its rows.
         store.add_token_rows(self.con, [row()])
-        store.save_project_cwd(self.con, "D--made-up", "D:\\made\\up")
+        store.save_project_cwd(self.con, "D:\\made\\up")
         store.add_limit_reading(self.con, T0, "seven_day", 40.0, T0 + timedelta(days=3))
         store.save_read_file(self.con, "D--made-up/sess-1.jsonl", 1, 2, 0, 2, "made-up digest")
 
@@ -283,7 +285,7 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.token_totals(self.con)[-1], 0)
         self.assertEqual(store.read_files(self.con), {})
         self.assertIsNotNone(store.latest_limit_reading(self.con, "seven_day"))
-        self.assertEqual(self.con.execute("SELECT cwd FROM project").fetchall(), [("D:\\made\\up",)])
+        self.assertEqual(self.con.execute("SELECT * FROM project").fetchall(), [])
 
     def test_a_read_file_table_from_before_digests_gains_the_column(self):
         # D-048 databases already have archived_file without digest; their rows read back with no digest.

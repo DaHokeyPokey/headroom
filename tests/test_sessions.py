@@ -38,7 +38,7 @@ ROW = TokenRow(
     "unknown",
 )
 
-PI_CWD = "D:\\made\\up"  # Claude Code names this folder's project D--made-up
+PI_CWD = "D:\\made\\up"  # Claude Code names this folder D--made-up; its project key is d:\made\up
 
 
 def pi_header(session_id="pi-sess-1", cwd=PI_CWD):
@@ -64,7 +64,7 @@ def pi_message(entry_id="e1", role="assistant", model="made-up-model", thinking=
 
 # Pi's entry id and its timestamp as written are the key; the timestamp column is the same time in UTC (AID-013).
 PI_ROW = TokenRow(
-    "e1", "2026-11-11T12:00:00+02:00", "2026-11-11T10:00:00+00:00", "pi-sess-1", "D--made-up", "made-up-model",
+    "e1", "2026-11-11T12:00:00+02:00", "2026-11-11T10:00:00+00:00", "pi-sess-1", "d:\\made\\up", "made-up-model",
     1, 2, 3, 4, "pi", "high",
 )
 
@@ -299,6 +299,33 @@ class ReadTokenRowsTest(unittest.TestCase):
 
         self.assertIsNone(self.read(other, rel="D--made-up/sess-1.jsonl").cwd)
 
+    def test_rows_take_their_project_from_the_recorded_cwd_in_one_letter_case(self):
+        # D-077, AID-035: the key is the path Windows compares, so D:\work\app and D:\work-app, which Claude Code
+        # gives one folder name, are two projects, and one folder in any letter case is one.
+        for cwd, folder, key in (
+            ("D:\\work\\app", "D--work-app", "d:\\work\\app"),
+            ("D:\\work-app", "D--work-app", "d:\\work-app"),
+            ("d:/Work/APP", "d--Work-APP", "d:\\work\\app"),
+            # AID-041: Windows gave this folder's sessions a folder already named in another letter case.
+            ("D:\\work\\app", "d--Work-APP", "d:\\work\\app"),
+        ):
+            line = assistant()
+            line["cwd"] = cwd
+            with self.subTest(cwd=cwd):
+                result = self.read(line, rel=f"{folder}/sess-1.jsonl")
+
+                self.assertEqual(([row.project for row in result.rows], result.cwd), ([key], cwd))
+
+    def test_recorded_cwd_reads_only_the_bytes_it_is_given(self):
+        # AID-037: the cwd a file had recorded when it was that size, so the worker can tell what an earlier read saw.
+        first = json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
+        self.read(first, assistant(), rel="D--made-up/sess-1.jsonl")
+        path = self.archive / "D--made-up" / "sess-1.jsonl"
+
+        for size, cwd in ((len(first), None), (len(first) + 20, None), (path.stat().st_size, "D:\\made\\up")):
+            with self.subTest(size=size):  # the second size cuts the cwd line off
+                self.assertEqual(sessions.recorded_cwd(self.archive, path, size), cwd)
+
     def test_effort_comes_from_per_turn_effort_then_effort(self):
         # AID-012: both sit on each assistant entry; perTurnEffort wins, and a response with neither is "unknown".
         def with_effort(msg_id, **fields):
@@ -340,18 +367,19 @@ class ProjectNameTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(sessions.project_name(name), name)
 
-    def test_a_lower_case_drive_letter_folder_gives_the_upper_case_project(self):
+    def test_a_file_without_a_recorded_cwd_takes_its_folder_name_with_an_upper_case_drive_letter(self):
+        # D-076: the worker then moves it to its folder's one recorded cwd, when every file recording one agrees.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "d--made-up" / "sess-1.jsonl"
         path.parent.mkdir()
         line = assistant()
-        line["cwd"] = "d:\\made\\up"
+        del line["cwd"]
         path.write_text(json.dumps(line) + "\n", encoding="utf-8")
 
         result = sessions.read_token_rows(Path(tmp.name), path)
 
-        self.assertEqual(([row.project for row in result.rows], result.cwd), (["D--made-up"], "d:\\made\\up"))
+        self.assertEqual(([row.project for row in result.rows], result.cwd), (["D--made-up"], None))
 
 
 class ReadPiRowsTest(unittest.TestCase):
@@ -401,7 +429,7 @@ class ReadPiRowsTest(unittest.TestCase):
 
         claude_rows = sessions.read_token_rows(claude.parents[1], claude).rows
 
-        self.assertEqual({r.project for r in claude_rows + self.read(pi_header(), pi_message()).rows}, {"D--made-up"})
+        self.assertEqual({r.project for r in claude_rows + self.read(pi_header(), pi_message()).rows}, {"d:\\made\\up"})
 
     def test_lines_without_tokens_are_skipped_and_not_counted(self):
         no_usage = pi_message("e2")
