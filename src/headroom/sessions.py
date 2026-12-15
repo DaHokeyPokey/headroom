@@ -244,9 +244,11 @@ def _storable(value: object) -> bool:
 
 
 def project_key(cwd: str) -> str:
-    """A project's key: its folder's path in lower case, with "/" read as "\\", as Windows compares paths. So one
-    folder in any letter case is one project, and folders Claude Code gives one name are two (D-077, AID-035)."""
-    return ntpath.normcase(cwd)
+    """A project's key: its folder's path as Windows compares paths, in lower case, with "/" read as "\\", and with no
+    trailing separator but a drive's or share's root, which always has one. So one folder however it is spelled is
+    one project, and folders Claude Code gives one name are two (D-077, AID-035, PR #18 review 1)."""
+    drive, rest = ntpath.splitdrive(ntpath.normpath(cwd))
+    return ntpath.normcase(drive + (rest or "\\"))  # normpath leaves a share root as written: with or without "\"
 
 
 def project_folder_name(cwd: str) -> str:

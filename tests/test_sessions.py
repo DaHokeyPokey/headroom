@@ -362,6 +362,17 @@ class ProjectNameTest(unittest.TestCase):
             self.assertEqual(sessions.project_folder_name(cwd), "D--work-App")
         self.assertEqual(sessions.project_name("d--work-App"), "D--work-App")
 
+    def test_a_project_key_drops_trailing_separators_and_keeps_roots(self):
+        # PR #18 review 1 (M1): Claude Code's D:\work\app and Pi's d:/WORK/app/ are one folder, so one key.
+        for cwds, key in (
+            (("D:\\work\\app", "d:/WORK/app/", "D:\\Work\\App\\\\"), "d:\\work\\app"),
+            (("D:\\", "d:/"), "d:\\"),
+            (("\\\\server\\share\\", "\\\\Server\\Share", "//server/share/"), "\\\\server\\share\\"),
+        ):
+            for cwd in cwds:
+                with self.subTest(cwd=cwd):
+                    self.assertEqual(sessions.project_key(cwd), key)
+
     def test_names_without_a_drive_letter_are_unchanged(self):
         for name in ("D--work-app", "-home-me-app", "--server-share-app", "dd--app", "d-app"):
             with self.subTest(name=name):

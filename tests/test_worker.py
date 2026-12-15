@@ -674,9 +674,11 @@ class RefreshWorkerTest(unittest.TestCase):
         return path
 
     def write_app(self):
-        """D:\\work\\app's sessions from both tools: 110 tokens."""
-        self.claude_file("app.jsonl", "D:\\work\\app", "msg_a")
-        self.pi_file("pi-app.jsonl", "D:\\work\\app", "e_a")
+        """D:\\work\\app's sessions from both tools: 120 tokens. Pi's second session spells the folder another way,
+        last, so the label keeps that spelling (PR #18 review 1, M1)."""
+        stamp(self.claude_file("app.jsonl", "D:\\work\\app", "msg_a"), 1)
+        stamp(self.pi_file("pi-app.jsonl", "D:\\work\\app", "e_a"), 2)
+        stamp(self.pi_file("pi-app2.jsonl", "d:/WORK/app/", "e_a2"), 3)
 
     def write_work_app(self):
         """D:\\work-app's sessions from both tools: 210 tokens. Claude Code gives both folders the name D--work-app."""
@@ -700,14 +702,14 @@ class RefreshWorkerTest(unittest.TestCase):
                 result.by_project,
                 [
                     ("d:\\work-app", "D:\\work-app", 21, 42, 63, 84, 210),
-                    ("d:\\work\\app", "D:\\work\\app", 11, 22, 33, 44, 110),
+                    ("d:\\work\\app", "d:/WORK/app/", 12, 24, 36, 48, 120),
                 ],
             )
             # The Projects tab shows one row per folder, named by its path.
             projects = project_days(result.by_day, (None, None, None))
             self.assertEqual(
                 [(project_label(key, cwd), sums[4]) for key, cwd, sums, _ in projects],
-                [("D:\\work-app", 210), ("D:\\work\\app", 110)],
+                [("D:\\work-app", 210), ("d:/WORK/app/", 120)],
             )
 
     def test_folders_claude_code_gives_one_name_are_two_projects(self):
