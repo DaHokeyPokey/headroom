@@ -10,7 +10,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, an
 
 from PySide6.QtCharts import QChartView
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QProgressBar, QPushButton, QTableWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QGraphicsTextItem,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTabWidget,
+)
 
 from headroom import window as window_module
 from headroom.limits import LimitReading
@@ -334,6 +344,19 @@ class MainWindowTest(unittest.TestCase):
         self.assertIn(NO_WEEK_TOKENS, self.texts())
         self.assertTrue(view.isHidden())
         self.assertEqual((back.isEnabled(), forward.isEnabled()), (False, False))
+
+    def test_the_legend_shows_a_name_from_a_session_file_as_written(self):
+        # PR #15 review 1: the legend reads its text as rich text, so markup in a model name was drawn, not shown.
+        self.window.findChild(QTabWidget).setCurrentIndex(2)  # the Tokens tab, so the legend has room
+        self.window.show()
+        self.addCleanup(self.window.close)
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [slice_row(-1, model="made-up <b>model</b>")])))
+        APP.processEvents()
+
+        view, group, _, _ = self.chart_parts()
+        drawn = {item.toPlainText() for item in view.scene().items() if isinstance(item, QGraphicsTextItem)}
+        self.assertIn("made-up <b>model</b> · xhigh", drawn)
+        self.assertEqual(group.count(), 3)  # the grouping itself is untouched
 
     def test_a_week_with_no_tokens_says_so(self):
         self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [slice_row(-30)])))

@@ -1,3 +1,4 @@
+import html
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
@@ -393,7 +394,7 @@ def week_card() -> tuple[QFrame, Show]:
         size, label_format = axis_unit(top)
         chart.removeAllSeries()
         for index, (name, points) in enumerate(lines):
-            series = QLineSeries(name=name)
+            series = QLineSeries(name=html.escape(name))  # the legend reads it as rich text (PR #15 review 1)
             pen = QPen(QColor(LINE_COLORS[index % 4]), 2, LINE_STYLES[index // 4 % len(LINE_STYLES)])
             series.setPen(pen)
             for day, total in enumerate(points):
