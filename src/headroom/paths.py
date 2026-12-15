@@ -30,6 +30,11 @@ def claude_projects_dir() -> Path:
     return Path.home() / ".claude" / "projects"
 
 
+def pi_sessions_dir() -> Path:
+    """Pi Agent's session files. In ~/.pi the app reads nothing else, and never auth.json (D-067)."""
+    return Path.home() / ".pi" / "agent" / "sessions"
+
+
 def app_data_dir() -> Path:
     return Path(os.environ["LOCALAPPDATA"]) / "headroom"
 

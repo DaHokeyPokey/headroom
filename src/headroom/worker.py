@@ -14,11 +14,12 @@ from headroom import store
 from headroom.archive import archive_sessions
 from headroom.limits import LimitReading, LimitTracker
 from headroom.paths import is_link_entry
-from headroom.sessions import READ_RULES, read_token_rows
+from headroom.sessions import READ_RULES, project_folder_name, read_pi_rows, read_token_rows
 
 log = logging.getLogger(__name__)
 
 REFRESH_MS = 60_000
+PI_FOLDER = "pi"  # Pi's sessions are archived here, so no archived Claude Code file moves (AID-015)
 
 
 class Refresh(NamedTuple):
@@ -32,7 +33,7 @@ class Refresh(NamedTuple):
     limit_file_state: str  # LimitTracker.file_state
     format_problems: int  # lines across the archive that failed the format check (D-022)
     archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
-    copy_failures: int = 0  # Claude Code folders or files that could not be listed or copied, as archive_sessions
+    copy_failures: int = 0  # Claude Code and Pi folders or files not listed or copied, summed from archive_sessions
 
 
 class RefreshWorker(QObject):
@@ -42,9 +43,13 @@ class RefreshWorker(QObject):
     refreshed = Signal(object)  # a Refresh
     failed = Signal(str)  # the error type only: an error message could quote file contents
 
-    def __init__(self, source: Path, archive: Path, db_path: Path, status_path: Path, interval_ms: int = REFRESH_MS):
+    def __init__(
+        self, source: Path, pi_source: Path, archive: Path, db_path: Path, status_path: Path,
+        interval_ms: int = REFRESH_MS,
+    ):
         super().__init__()
         self._source = source
+        self._pi_source = pi_source
         self._archive = archive
         self._db_path = db_path
         self._status_path = status_path
@@ -118,6 +123,7 @@ class RefreshWorker(QObject):
                 _require_archive(self._archive)
             # Set before the scan, so a failed scan still shows that the copy was incomplete (PR #3 review 5).
             _, copy_failures = archive_sessions(self._source, self._archive)
+            copy_failures += archive_sessions(self._pi_source, self._archive / PI_FOLDER)[1]
             self._read_archive()
             con = self._con
             self._tokens = (
@@ -171,10 +177,13 @@ class RefreshWorker(QObject):
             if rebuild:
                 store.clear_token_rows(self._con)
             for path, version in changed:
-                parsed = read_token_rows(self._archive, path)
-                store.add_token_rows(self._con, parsed.rows)
                 rel = path.relative_to(self._archive)
-                store.save_project_cwd(self._con, rel.parts[0], parsed.cwd)
+                pi = rel.parts[0] == PI_FOLDER
+                parsed = read_pi_rows(path) if pi else read_token_rows(self._archive, path)
+                store.add_token_rows(self._con, parsed.rows)
+                # A Pi file's project is named after the folder its header gives, which is its cwd.
+                project = project_folder_name(parsed.cwd or "") if pi else rel.parts[0]
+                store.save_project_cwd(self._con, project, parsed.cwd)
                 # A row from a last line with no newline vanishes if text is appended without one, so such a file
                 # gets no digest and its next change rebuilds (D-050). Cut-off last lines give no row and are fine.
                 digest = None if parsed.open_row else _digest(path, version[1])

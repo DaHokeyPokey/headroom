@@ -9,7 +9,7 @@ from PySide6.QtCore import QLockFile, QMetaObject, Qt, QThread
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from headroom.paths import app_data_dir, archive_dir, claude_projects_dir, is_link_entry
+from headroom.paths import app_data_dir, archive_dir, claude_projects_dir, is_link_entry, pi_sessions_dir
 from headroom.window import build_main_window
 from headroom.worker import RefreshWorker
 
@@ -144,7 +144,9 @@ def main() -> int:
     app.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
     window = build_main_window()
     projects = claude_projects_dir()
-    worker = RefreshWorker(projects, archive_dir(), data / "usage.duckdb", projects.parent / "statusline-last.json")
+    worker = RefreshWorker(
+        projects, pi_sessions_dir(), archive_dir(), data / "usage.duckdb", projects.parent / "statusline-last.json"
+    )
     # Queued to the window's UI thread, and connected before the first refresh can arrive.
     worker.refreshed.connect(window.show_refresh)
     worker.failed.connect(window.show_failure)

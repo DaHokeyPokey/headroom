@@ -5,7 +5,7 @@
 
 # Headroom
 
-Headroom is a personal Windows desktop app for tracking Claude usage. It shows 5-hour and weekly limit usage and Claude Code token counts, in total and per project, and keeps a local archive of Claude Code sessions.
+Headroom is a personal Windows desktop app for tracking Claude usage. It shows 5-hour and weekly limit usage and Claude Code and Pi Agent token counts, in total and per project, and keeps a local archive of both tools' sessions.
 
 ## Status
 
@@ -43,8 +43,8 @@ This writes `dist\Headroom.exe`, a single file that runs without Python or uv in
 - `src/headroom/style.qss`: all colors, fonts, and rounded corners
 - `src/headroom/headroom.ico`: the app icon for the window, the taskbar, and the .exe, made from `assets/headroom-icon.svg`
 - `src/headroom/paths.py`: where session files and app data live, and the link check
-- `src/headroom/archive.py`: copies Claude Code session files into the local archive, never deleting from it
-- `src/headroom/sessions.py`: turns archived session files into token rows
+- `src/headroom/archive.py`: copies Claude Code and Pi Agent session files into the local archive, never deleting from it
+- `src/headroom/sessions.py`: turns archived session files into token rows, each with its tool (`claude-code` or `pi`) and its effort or thinking level
 - `src/headroom/store.py`: DuckDB tables, the queries behind the totals, and which archived files have been read, so a restart reads only new or changed ones
 - `src/headroom/limits.py`: reads the 5-hour and weekly limits from `statusline-last.json`
 - `src/headroom/worker.py`: the background refresh, which runs the steps above every minute off the interface thread
@@ -66,4 +66,4 @@ Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch
 
 ## Privacy
 
-The app reads only `statusline-last.json` and the `projects/` folder under `~/.claude`. It never opens the Claude login credentials, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\headroom\`: the session archive, the DuckDB file, the lock file, and a log that holds counts and file names only. The archive can contain secrets from past sessions, so keep that folder out of any Git repo or cloud-synced folder.
+The app reads only `statusline-last.json` and the `projects/` folder under `~/.claude`, and only the `agent/sessions/` folder under `~/.pi`. It never opens the Claude login credentials or Pi's `auth.json`, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\headroom\`: the session archive (Pi Agent's sessions are in its `pi\` folder), the DuckDB file, the lock file, and a log that holds counts and file names only. The archive can contain secrets from past Claude Code and Pi Agent sessions, so keep that folder out of any Git repo or cloud-synced folder.

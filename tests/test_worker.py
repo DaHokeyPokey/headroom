@@ -11,13 +11,16 @@ from unittest import mock
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Slot
 
+import duckdb
+
+from headroom import archive as archive_module
 from headroom import worker as worker_module
 from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
 from headroom.paths import app_data_dir, is_link
 from headroom.worker import RefreshWorker
 from tests.test_archive import make_dir_link
 from tests.test_limits import GOOD, WRITTEN, status
-from tests.test_sessions import assistant
+from tests.test_sessions import assistant, pi_header, pi_message
 
 # Signals between threads and QLockFile's owner check need an application object.
 APP = QCoreApplication.instance() or QCoreApplication([])
@@ -46,13 +49,17 @@ class RefreshWorkerTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        self.root = root = Path(tmp.name)
         self.source = root / ".claude" / "projects"
         self.session = self.source / PROJECT / "sess-1.jsonl"
         self.session.parent.mkdir(parents=True)
         self.status_path = root / ".claude" / "statusline-last.json"
+        self.pi_source = root / ".pi" / "agent" / "sessions"  # not made: no Pi sessions unless a test writes one
+        self.pi_session = self.pi_source / "--D--made-up--" / "2026-11-11_pi-sess-1.jsonl"
         self.archive = root / "app" / "archive"
-        self.worker = RefreshWorker(self.source, self.archive, root / "app" / "usage.duckdb", self.status_path)
+        self.worker = RefreshWorker(
+            self.source, self.pi_source, self.archive, root / "app" / "usage.duckdb", self.status_path
+        )
         self.addCleanup(self.worker.stop)  # closes the database before the folder is removed
         self.results, self.failures = [], []
         self.worker.refreshed.connect(lambda result: self.results.append(result))
@@ -60,6 +67,12 @@ class RefreshWorkerTest(unittest.TestCase):
 
     def write_session(self, *lines):
         with open(self.session, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
+
+    def write_pi(self, *lines):
+        self.pi_session.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.pi_session, "a", encoding="utf-8") as f:
             for line in lines:
                 f.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
 
@@ -108,7 +121,9 @@ class RefreshWorkerTest(unittest.TestCase):
     def restart(self) -> tuple[RefreshWorker, list]:
         """Stop the worker and start a new one on the same folders and database, as an app restart does."""
         self.worker.stop()
-        again = RefreshWorker(self.source, self.archive, self.archive.parent / "usage.duckdb", self.status_path)
+        again = RefreshWorker(
+            self.source, self.pi_source, self.archive, self.archive.parent / "usage.duckdb", self.status_path
+        )
         self.addCleanup(again.stop)
         results = []
         again.refreshed.connect(results.append)
@@ -361,7 +376,7 @@ class RefreshWorkerTest(unittest.TestCase):
 
         def one_failed(source, archive):
             copied, _ = real(source, archive)
-            return copied, 1
+            return copied, int(source == self.source)  # a Claude Code file; the Pi folder is not there
 
         with mock.patch.object(worker_module, "archive_sessions", one_failed):
             self.worker.run_cycle()
@@ -379,7 +394,7 @@ class RefreshWorkerTest(unittest.TestCase):
 
         def one_failed(source, archive):
             copied, _ = real(source, archive)
-            return copied, 1
+            return copied, int(source == self.source)  # a Claude Code file; the Pi folder is not there
 
         with (
             mock.patch.object(worker_module, "archive_sessions", one_failed),
@@ -538,9 +553,158 @@ class RefreshWorkerTest(unittest.TestCase):
         main = threading.get_ident()
         self.assertEqual(len(catcher.results), 1)
         self.assertEqual(catcher.results[0].totals, (10, 20, 30, 40, 100))
-        self.assertEqual(len(work_threads), 1)
-        self.assertNotEqual(work_threads[0], main)
+        self.assertEqual(len(work_threads), 2)  # Claude Code's sessions, then Pi's
+        self.assertNotIn(main, work_threads)
         self.assertEqual(catcher.thread_id, main)
+
+    def stored(self, sql: str) -> list:
+        return self.worker._con.execute(sql).fetchall()
+
+    def test_pi_sessions_are_archived_under_pi_and_counted_with_claude_codes(self):
+        # D-067: one project for both tools' sessions in D:\made\up, and every row says which tool and effort.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+
+        self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())  # Claude Code's files stay where they were
+        self.assertEqual((self.archive / "pi" / self.pi_session.relative_to(self.pi_source)).read_bytes(),
+                         self.pi_session.read_bytes())
+        self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 11, 22, 33, 44, 110)])
+        self.assertEqual((result.copy_failures, result.format_problems), (0, 0))
+        self.assertEqual(
+            self.stored("SELECT harness, effort, model FROM token_usage ORDER BY harness"),
+            [("claude-code", "unknown", "claude-test"), ("pi", "high", "made-up-model")],
+        )
+        for table in ("token_usage", "project", "archived_file"):  # no row or column holds message text
+            self.assertNotIn(SECRET, repr(self.stored(f"SELECT COLUMNS(*)::VARCHAR FROM {table}")))  # no pytz needed
+
+    def test_reading_the_same_files_again_never_counts_a_row_twice(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        self.worker.run_cycle()
+        self.worker.run_cycle()
+        self.write_pi(pi_message("e2"))  # an append is read again from the start
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            again.start()
+
+        self.assertEqual([r.totals for r in self.results[-1:] + results], [(12, 24, 36, 48, 120)] * 2)
+        self.assertEqual(again._con.execute("SELECT count(*) FROM token_usage").fetchone(), (3,))
+
+    def test_a_database_from_before_harness_and_effort_is_read_again_once(self):
+        # D-068: the columns are added, every archived file is read again under the new rules, and the archive and
+        # totals stay as they were.
+        self.write_session(assistant("msg_1", "req_1"), assistant("msg_2", "req_2"))
+        self.worker.run_cycle()
+        totals = self.results[-1].totals
+        self.worker.stop()
+        db = self.archive.parent / "usage.duckdb"
+        old = duckdb.connect(str(db))  # not store.connect, which would add the columns back
+        old.execute("ALTER TABLE token_usage DROP COLUMN harness")
+        old.execute("ALTER TABLE token_usage DROP COLUMN effort")
+        old.execute("UPDATE archived_file SET rules = 3")  # the rules before D-068
+        old.close()
+        archived = {path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "read_token_rows", wraps=worker_module.read_token_rows) as read:
+            again.run_cycle()
+            again.run_cycle()
+
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual([r.totals for r in results], [totals, totals])
+        stored = again._con.execute("SELECT DISTINCT harness, effort FROM token_usage").fetchall()
+        self.assertEqual(stored, [("claude-code", "unknown")])
+        self.assertEqual({path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}, archived)
+
+    def pi_elsewhere(self, folder: Path) -> Path:
+        """A Pi sessions tree outside ~/.pi, for a link to point at."""
+        session = folder / "--D--elsewhere--" / "x.jsonl"
+        session.parent.mkdir(parents=True)
+        session.write_text(json.dumps(pi_header()) + "\n" + json.dumps(pi_message()) + "\n", encoding="utf-8")
+        return folder
+
+    def assert_nothing_from_pi(self, copy_failures: int):
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error, result.totals[-1]), (copy_failures, None, 0))
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [])
+
+    def test_a_linked_pi_agent_folder_is_refused(self):
+        elsewhere = self.pi_elsewhere(self.root / "elsewhere" / "sessions").parent
+        self.pi_source.parent.parent.mkdir()
+        make_dir_link(elsewhere, self.pi_source.parent)
+
+        with self.assertLogs(archive_module.log, "WARNING") as logs:
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+        self.assertIn("WARNING:headroom.archive:Archive skipped: agent is a link", logs.output)
+
+    def test_a_linked_pi_sessions_folder_is_refused(self):
+        self.pi_source.parent.mkdir(parents=True)
+        make_dir_link(self.pi_elsewhere(self.root / "elsewhere"), self.pi_source)
+
+        with self.assertLogs(archive_module.log, "WARNING"):
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+
+    def test_a_linked_pi_archive_folder_is_refused(self):
+        self.write_pi(pi_header(), pi_message())
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.archive.mkdir(parents=True)
+        make_dir_link(outside, self.archive / "pi")
+
+        with self.assertLogs(archive_module.log, "WARNING"):
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_linked_folder_in_the_pi_sessions_folder_is_skipped(self):
+        self.write_pi(pi_header(), pi_message())
+        make_dir_link(self.pi_elsewhere(self.root / "elsewhere") / "--D--elsewhere--", self.pi_source / "--D--linked--")
+
+        self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.totals[-1]), (0, 10))
+        archived = self.archive / "pi" / self.pi_session.relative_to(self.pi_source)
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [archived])
+
+    def test_a_linked_pi_session_file_is_skipped(self):
+        outside = self.pi_elsewhere(self.root / "elsewhere") / "--D--elsewhere--" / "x.jsonl"
+        self.pi_session.parent.mkdir(parents=True)
+        try:
+            os.symlink(outside, self.pi_session)
+        except OSError:
+            self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(0)
+
+    def test_session_files_that_cannot_be_copied_are_counted_from_both_tools(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        real = archive_module._copy_if_changed
+
+        def fails(src, *args):
+            if src in (self.session, self.pi_session):
+                raise PermissionError(13, "made-up copy failure")
+            return real(src, *args)
+
+        with mock.patch.object(archive_module, "_copy_if_changed", fails):
+            with self.assertLogs(archive_module.log, "WARNING"):
+                self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error), (2, None))
 
     def test_logs_and_results_hold_counts_and_file_names_only(self):
         self.write_session(assistant(), '{"broken": "' + SECRET)

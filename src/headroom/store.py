@@ -23,8 +23,13 @@ CREATE TABLE IF NOT EXISTS token_usage (
     output_tokens BIGINT NOT NULL,
     cache_write_tokens BIGINT NOT NULL,
     cache_read_tokens BIGINT NOT NULL,
+    harness VARCHAR,  -- 'claude-code' or 'pi' (D-068)
+    effort VARCHAR,  -- the tool's own effort or thinking level word, or 'unknown'
     PRIMARY KEY (message_id, request_id)
 );
+-- Tables made before D-068 lack both; READ_RULES 4 then reads the archive again, so every row gets them.
+ALTER TABLE token_usage ADD COLUMN IF NOT EXISTS harness VARCHAR;
+ALTER TABLE token_usage ADD COLUMN IF NOT EXISTS effort VARCHAR;
 CREATE SEQUENCE IF NOT EXISTS limit_snapshot_order;
 CREATE TABLE IF NOT EXISTS limit_snapshot (
     captured_at TIMESTAMPTZ NOT NULL,
