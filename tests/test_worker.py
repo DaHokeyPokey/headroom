@@ -15,13 +15,14 @@ from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Q
 import duckdb
 
 from headroom import archive as archive_module
+from headroom import limits as limits_module
 from headroom import worker as worker_module
 from headroom.limits import LimitReading
 from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
 from headroom.paths import app_data_dir, is_link
 from headroom.worker import RefreshWorker
 from tests.test_archive import make_dir_link
-from tests.test_limits import GOOD, WEEK_RESET, WRITTEN, status
+from tests.test_limits import CODEX, CODEX_GOOD, GOOD, WEEK_RESET, WRITTEN, file_time_fails, status
 from tests.test_sessions import assistant, pi_header, pi_message
 
 # Signals between threads and QLockFile's owner check need an application object.
@@ -67,9 +68,11 @@ class RefreshWorkerTest(unittest.TestCase):
         self.status_path = root / ".claude" / "statusline-last.json"
         self.pi_source = root / ".pi" / "agent" / "sessions"  # not made: no Pi sessions unless a test writes one
         self.pi_session = self.pi_source / "--D--made-up--" / "2026-11-11_pi-sess-1.jsonl"
+        self.codex_path = root / ".pi" / "agent" / "codex-limit-last.json"  # not made unless a test writes it
         self.archive = root / "app" / "archive"
         self.worker = RefreshWorker(
-            self.source, self.pi_source, self.archive, root / "app" / "usage.duckdb", self.status_path
+            self.source, self.pi_source, self.archive, root / "app" / "usage.duckdb", self.status_path,
+            self.codex_path,
         )
         self.addCleanup(self.worker.stop)  # closes the database before the folder is removed
         self.results, self.failures = [], []
@@ -90,6 +93,112 @@ class RefreshWorkerTest(unittest.TestCase):
     def write_status(self):
         self.status_path.write_text(json.dumps(status()), encoding="utf-8")
         os.utime(self.status_path, (WRITTEN.timestamp(), WRITTEN.timestamp()))
+
+    def write_codex(self, data=CODEX, path=None, written=WRITTEN):
+        """A made-up codex-limit-last.json, as pi/codex-limit-file.js writes it."""
+        path = path or self.codex_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        os.utime(path, (written.timestamp(), written.timestamp()))
+
+    def test_a_codex_file_time_that_cannot_be_converted_keeps_codex_and_claude_and_tokens_still_advance(self):
+        # PR #17 review F2: the error escaped the refresh, so Claude's readings and the token counts stopped too.
+        self.write_session(assistant("msg_0", "req_0"))
+        self.write_status()
+        self.write_codex()
+        self.worker.run_cycle()
+        last_codex = CODEX_GOOD
+
+        for n, error in enumerate((OSError, OverflowError, ValueError), start=1):
+            with self.subTest(error=error.__name__):
+                codex_time = WRITTEN + timedelta(minutes=n)
+                claude_time = codex_time + timedelta(seconds=30)
+                self.write_session(assistant(f"msg_{n}", f"req_{n}"))
+                self.status_path.write_text(json.dumps(status(five=20 + n)), encoding="utf-8")
+                os.utime(self.status_path, (claude_time.timestamp(), claude_time.timestamp()))
+                self.write_codex({"rate_limits": {"five_hour": {"used_percentage": 50 + n, "resets_at": 1797300600}}},
+                                 written=codex_time)
+
+                with mock.patch.object(limits_module, "datetime", file_time_fails(error, codex_time)):
+                    self.worker.run_cycle()
+
+                self.assertEqual(self.failures, [])
+                result = self.results[-1]
+                self.assertEqual(result.codex_limits, last_codex)
+                self.assertEqual(result.limits["five_hour"].updated_at, claude_time)
+                self.assertEqual(result.limits["five_hour"].used_percentage, 20 + n)
+                self.assertEqual(result.totals[-1], 100 * (n + 1))
+
+                self.worker.run_cycle()  # the same file, now with a time that converts
+
+                recovered = LimitReading(codex_time, 50.0 + n, CODEX_GOOD["five_hour"].resets_at)
+                last_codex = {**last_codex, "five_hour": recovered}
+                self.assertEqual(self.results[-1].codex_limits, last_codex)
+
+    def test_a_refresh_carries_both_agents_readings(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.write_codex()
+
+        self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual((result.limits, result.limit_file_state), (GOOD, "found"))
+        self.assertEqual((result.codex_limits, result.codex_file_state), (CODEX_GOOD, "found"))
+        self.assertEqual(self.stored("SELECT count(*) FROM codex_limit_snapshot"), [(2,)])
+
+    def test_a_bad_codex_file_leaves_the_claude_readings_and_tokens_untouched(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        elsewhere = self.root / "elsewhere-agent"
+        self.write_codex(path=elsewhere / "codex-limit-last.json")
+        no_codex = {"five_hour": None, "seven_day": None}
+
+        def missing(agent):
+            pass
+
+        def mid_write(agent):  # what a read sees while a plain write is part done
+            self.write_codex('{"rate_limits": {"five_hour": {"used_perc', agent / "codex-limit-last.json")
+
+        def invalid(agent):
+            self.write_codex("[]", agent / "codex-limit-last.json")
+
+        def no_rate_limits(agent):
+            self.write_codex({"session_id": "made-up"}, agent / "codex-limit-last.json")
+
+        def linked_file(agent):
+            agent.mkdir(parents=True)
+            try:
+                os.symlink(elsewhere / "codex-limit-last.json", agent / "codex-limit-last.json")
+            except OSError:
+                self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        def linked_agent_folder(agent):
+            agent.parent.mkdir(parents=True)
+            make_dir_link(elsewhere, agent)
+
+        cases = [
+            (missing, "missing"), (mid_write, "found"), (invalid, "found"), (no_rate_limits, "found"),
+            (linked_file, "refused"), (linked_agent_folder, "refused"),
+        ]
+        for index, (make, state) in enumerate(cases):
+            with self.subTest(case=make.__name__):
+                agent = self.root / f"home-{index}" / ".pi" / "agent"
+                make(agent)
+                worker = RefreshWorker(
+                    self.source, self.pi_source, self.archive, self.root / f"db-{index}" / "usage.duckdb",
+                    self.status_path, agent / "codex-limit-last.json",
+                )
+                self.addCleanup(worker.stop)
+                results = []
+                worker.refreshed.connect(results.append)
+
+                worker.run_cycle()
+
+                [result] = results
+                self.assertEqual((result.codex_limits, result.codex_file_state), (no_codex, state))
+                self.assertEqual((result.limits, result.limit_file_state), (GOOD, "found"))
+                self.assertEqual((result.archive_error, result.totals), (None, (10, 20, 30, 40, 100)))
 
     def archive_errors(self) -> list[str]:
         """The error types of refreshes whose archive part failed; their limits were still read (PR #3 review 4)."""
@@ -144,7 +253,8 @@ class RefreshWorkerTest(unittest.TestCase):
         """Stop the worker and start a new one on the same folders and database, as an app restart does."""
         self.worker.stop()
         again = RefreshWorker(
-            self.source, self.pi_source, self.archive, self.archive.parent / "usage.duckdb", self.status_path
+            self.source, self.pi_source, self.archive, self.archive.parent / "usage.duckdb", self.status_path,
+            self.codex_path,
         )
         self.addCleanup(again.stop)
         results = []
@@ -527,11 +637,11 @@ class RefreshWorkerTest(unittest.TestCase):
         real = worker_module.LimitTracker
         calls = []
 
-        def fails_once(*args):
+        def fails_once(*args, **kwargs):
             calls.append(args)
             if len(calls) == 1:
                 raise OSError("made-up setup failure")
-            return real(*args)
+            return real(*args, **kwargs)
 
         with mock.patch.object(worker_module, "LimitTracker", side_effect=fails_once):
             self.worker.run_cycle()
@@ -540,6 +650,29 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(self.failures, ["OSError"])
         self.assertEqual(len(self.results), 1)
         self.assertEqual(self.results[0].totals, (10, 20, 30, 40, 100))
+
+    def test_a_failed_codex_tracker_setup_is_retried_in_full(self):
+        # D-049: the Codex tracker is built under the same all-or-nothing rule as Claude's.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.write_codex()
+        real = worker_module.LimitTracker
+        calls = []
+
+        def codex_fails_once(*args, **kwargs):
+            calls.append(args)
+            if args[1] == self.codex_path and len(calls) == 2:
+                raise OSError("made-up setup failure")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(worker_module, "LimitTracker", side_effect=codex_fails_once):
+            self.worker.run_cycle()
+            self.worker.run_cycle()
+
+        self.assertEqual(self.failures, ["OSError"])
+        self.assertEqual([args[1] for args in calls], [self.status_path, self.codex_path] * 2)
+        [result] = self.results
+        self.assertEqual((result.limits, result.codex_limits), (GOOD, CODEX_GOOD))
 
     def test_a_folder_that_cannot_be_listed_fails_the_refresh(self):
         # PR #3 review: os.walk skips such a folder silently, which would report a refresh that missed files.
@@ -751,7 +884,7 @@ class RefreshWorkerTest(unittest.TestCase):
         make_dir_link(real_app, self.root / "linked-app")
         linked = RefreshWorker(
             self.source, self.pi_source, self.root / "linked-app" / "archive", self.root / "db" / "usage.duckdb",
-            self.status_path,
+            self.status_path, self.codex_path,
         )
         self.addCleanup(linked.stop)
         results = []
@@ -862,8 +995,10 @@ class RefreshWorkerTest(unittest.TestCase):
             denied.append(pi)
             self.worker.run_cycle()  # ~/.pi cannot be inspected
 
-        self.assertEqual([path for path in looked_up if path.is_relative_to(pi)], [pi, pi])
+        # Per refresh, the Pi copy and the Codex limit read (D-070) each look at ~/.pi once.
+        self.assertEqual([path for path in looked_up if path.is_relative_to(pi)], [pi] * 4)
         self.assertEqual([result.copy_failures for result in self.results], [1, 1])
+        self.assertEqual([result.codex_file_state for result in self.results], ["refused", "unreadable"])
 
     def test_a_linked_pi_archive_folder_is_refused(self):
         self.write_pi(pi_header(), pi_message())

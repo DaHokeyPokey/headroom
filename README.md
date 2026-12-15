@@ -46,9 +46,10 @@ This writes `dist\Headroom.exe`, a single file that runs without Python or uv in
 - `src/headroom/archive.py`: copies Claude Code and Pi Agent session files into the local archive, never deleting from it
 - `src/headroom/sessions.py`: turns archived session files into token rows, each with its tool (`claude-code` or `pi`) and its effort or thinking level
 - `src/headroom/store.py`: DuckDB tables, the queries behind the totals, and which archived files have been read, so a restart reads only new or changed ones
-- `src/headroom/limits.py`: reads the 5-hour and weekly limits from `statusline-last.json`
+- `src/headroom/limits.py`: reads the 5-hour and weekly limits from Claude Code's `statusline-last.json` and Codex's `codex-limit-last.json`
 - `src/headroom/worker.py`: the background refresh, which runs the steps above every minute off the interface thread
 - `src/headroom/__main__.py`: startup, the one-time move of v0.1.0's data, the lock that stops a second copy, the log, and the link from the refresh to the window
+- `pi/codex-limit-file.js`: the Pi extension that saves Codex's limits for Headroom (see Codex limits from Pi). It is not part of the .exe
 - `assets/`: the logo and the README banners, as SVG
 - `tests/`: `unittest` tests that use only temporary folders and made-up data
 
@@ -59,6 +60,12 @@ uv run python -m unittest discover -s tests
 ```
 
 To look at the pages without touching your real data, point `USERPROFILE` and `LOCALAPPDATA` at temporary folders that hold made-up `.claude` files, then run `.venv\Scripts\python.exe -m headroom`. Use the venv's Python here, not `uv run`, because uv keeps its own cache under `LOCALAPPDATA`.
+
+The tests for `pi/codex-limit-file.js` run it under Node with a temporary home folder, and are skipped when `node` is not installed.
+
+## Codex limits from Pi
+
+Each Codex reply carries its 5-hour limit, its weekly limit, or both, and Pi Agent 1.10 or newer hands them to extensions. To let Headroom see them, copy `pi/codex-limit-file.js` from this repository into `~/.pi/agent/extensions/` and restart Pi. It needs no other plugin. The extension only listens: when a Codex reply brings new numbers, it saves them to `~/.pi/agent/codex-limit-last.json`, and Headroom reads that file on every refresh and stores the readings next to Claude's. The extension makes no network calls and never reads Pi's login, `auth.json`, your email, or your plan. The Codex numbers update only while you use Codex in Pi. Headroom keeps the last good reading for each window, so a reply that carries only one window leaves the other as it was, and between Codex sessions both stay at their last values. Headroom stores the Codex readings but does not show them yet.
 
 ## Tokens page
 
@@ -74,4 +81,4 @@ Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch
 
 ## Privacy
 
-The app reads only `statusline-last.json` and the `projects/` folder under `~/.claude`, and only the `agent/sessions/` folder under `~/.pi`. It never opens the Claude login credentials or Pi's `auth.json`, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\headroom\`: the session archive (Pi Agent's sessions are in its `pi\` folder), the DuckDB file, the lock file, and a log that holds counts and file names only. The archive can contain secrets from past Claude Code and Pi Agent sessions, so keep that folder out of any Git repo or cloud-synced folder.
+The app reads only `statusline-last.json` and the `projects/` folder under `~/.claude`, and only the `agent/sessions/` folder and `agent/codex-limit-last.json` under `~/.pi`. It never opens the Claude login credentials or Pi's `auth.json`, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\headroom\`: the session archive (Pi Agent's sessions are in its `pi\` folder), the DuckDB file, the lock file, and a log that holds counts and file names only. The archive can contain secrets from past Claude Code and Pi Agent sessions, so keep that folder out of any Git repo or cloud-synced folder.
