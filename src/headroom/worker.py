@@ -103,7 +103,7 @@ class RefreshWorker(QObject):
         try:
             limits = LimitTracker(con, self._status_path)
             # ~/.pi is checked too, as for Pi's sessions: nothing below a linked ~/.pi is read (PR #13 review 2).
-            codex_limits = LimitTracker(con, self._codex_path, "codex_limit_snapshot", 2)
+            codex_limits = LimitTracker(con, self._codex_path, table="codex_limit_snapshot", folders=2)
             saved = store.read_files(con)
             # A database from before archived_file (D-048) has rows but no checkpoints to show what the archive held,
             # so a missing or linked archive would look empty and the rebuild would drop rows (PR #3 review 5).

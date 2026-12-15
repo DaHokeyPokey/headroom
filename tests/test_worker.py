@@ -637,11 +637,11 @@ class RefreshWorkerTest(unittest.TestCase):
         real = worker_module.LimitTracker
         calls = []
 
-        def fails_once(*args):
+        def fails_once(*args, **kwargs):
             calls.append(args)
             if len(calls) == 1:
                 raise OSError("made-up setup failure")
-            return real(*args)
+            return real(*args, **kwargs)
 
         with mock.patch.object(worker_module, "LimitTracker", side_effect=fails_once):
             self.worker.run_cycle()
@@ -659,11 +659,11 @@ class RefreshWorkerTest(unittest.TestCase):
         real = worker_module.LimitTracker
         calls = []
 
-        def codex_fails_once(*args):
+        def codex_fails_once(*args, **kwargs):
             calls.append(args)
             if args[1] == self.codex_path and len(calls) == 2:
                 raise OSError("made-up setup failure")
-            return real(*args)
+            return real(*args, **kwargs)
 
         with mock.patch.object(worker_module, "LimitTracker", side_effect=codex_fails_once):
             self.worker.run_cycle()
