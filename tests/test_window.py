@@ -200,6 +200,11 @@ class WeekTest(unittest.TestCase):
             with self.subTest(group=group):
                 self.assertEqual(week_lines(SLICES, 0, group), expected)
 
+    def test_rows_for_one_day_and_one_group_add_up_to_one_point(self):
+        rows = [slice_row(-1, total=7), slice_row(-1, project="D--other", cwd=None, total=5)]  # two projects
+
+        self.assertEqual(week_lines(rows, 0, "Model + effort"), [("claude-opus-5-5 · xhigh", [0] * 6 + [12])])
+
     def test_earlier_weeks_and_the_oldest_one(self):
         self.assertEqual(week_lines(SLICES, 1, "Harness"), [("Claude Code", [0, 0, 0, 0, 0, 0, 1000])])
         self.assertEqual(week_lines(SLICES, 2, "Harness"), [])
@@ -315,6 +320,47 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertIn("Dec 8 13:00 \u2013 Dec 15 13:00", self.texts())
         self.assertEqual((back.isEnabled(), forward.isEnabled()), (True, False))
+
+    def test_lines_rank_by_week_total_not_by_their_peak_day(self):
+        peak = slice_row(-1, harness="pi", total=50)  # the highest day, but 50 in the week
+        steady = [slice_row(-3, total=30), slice_row(-2, total=30)]  # 60 in the week
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [peak, *steady])))
+        self.window.findChild(QComboBox).setCurrentText("Harness")
+
+        self.assertEqual(self.lines(), [("Claude Code", [0, 0, 0, 0, 30, 30, 0]), ("Pi", [0, 0, 0, 0, 0, 0, 50])])
+        pens = [series.pen().color().name() for series in self.window.findChild(QChartView).chart().series()]
+        self.assertEqual(pens, ["#7c8cff", "#ffb547"])  # the first colour goes to the larger week
+
+    def test_a_refresh_with_the_next_weeks_anchor_redraws_the_chosen_week_and_grouping(self):
+        # The weekly reset passed: the anchor moves a week on and the counts change. One week back is now Dec 8 to 15.
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [slice_row(-8, total=4), slice_row(-1, total=5)])))
+        view, group, back, forward = self.chart_parts()
+        group.setCurrentText("Project")
+        back.click()
+        self.assertIn("Dec 1 13:00 \u2013 Dec 8 13:00", self.texts())
+
+        rows = [slice_row(-14, project="D--other", cwd=None, total=3), slice_row(-8, total=6), slice_row(-1, total=100)]
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR + timedelta(days=7), rows)))
+
+        self.assertIn("Dec 8 13:00 \u2013 Dec 15 13:00", self.texts())
+        days = view.chart().axes(Qt.Orientation.Horizontal)[0].categories()
+        self.assertEqual(days, ["Dec 8", "Dec 9", "Dec 10", "Dec 11", "Dec 12", "Dec 13", "Dec 14"])
+        self.assertEqual(self.lines(), [("D:\\made\\up", [0, 0, 0, 0, 0, 0, 6]), ("D--other", [3, 0, 0, 0, 0, 0, 0])])
+        self.assertEqual(group.currentText(), "Project")
+        self.assertEqual((back.isEnabled(), forward.isEnabled()), (False, True))  # still one week back
+
+    def test_two_days_that_start_on_one_date_keep_a_label_each(self):
+        # A clock change can start two 24-hour days on one date, and the axis drops a repeated label.
+        real = window_module.day_label
+
+        def ninth_reads_as_eighth(moment: datetime) -> str:
+            return "Dec 8" if moment.astimezone().day == 9 else real(moment)
+
+        with mock.patch.object(window_module, "day_label", ninth_reads_as_eighth):
+            self.window.show_refresh(REFRESH)
+
+        days = self.window.findChild(QChartView).chart().axes(Qt.Orientation.Horizontal)[0].categories()
+        self.assertEqual(days, ["Dec 8", "Dec 8\u200b", "Dec 10", "Dec 11", "Dec 12", "Dec 13", "Dec 14"])
 
     def test_previous_week_stops_at_the_first_token_not_at_a_zero_count_row(self):
         # PR #15 review 1: a row of four zero counts sent Previous week into empty weeks before the first token.
