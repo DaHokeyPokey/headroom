@@ -2,25 +2,43 @@
 
 import os
 import unittest
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
 
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QProgressBar, QTableWidget
+from PySide6.QtCharts import QChartView
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QGraphicsTextItem,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTabWidget,
+)
 
 from headroom import window as window_module
 from headroom.limits import LimitReading
 from headroom.window import (
     NO_LIMITS,
     NO_TOKENS,
+    NO_WEEK_TOKENS,
+    axis_unit,
     banner_text,
     build_main_window,
     compact,
+    day_label,
     limit_view,
+    oldest_week,
     project_label,
     stamp,
+    week_lines,
+    week_title,
 )
 from headroom.worker import Refresh
 
@@ -40,10 +58,26 @@ def local(*args) -> datetime:
     return datetime(*args).astimezone()
 
 
+def slice_row(day, model="claude-opus-5-5", effort="xhigh", harness="claude-code", project="D--made-up",
+              cwd="D:\\made\\up", total=10):
+    """A made-up store.tokens_by_slice row."""
+    return day, model, effort, harness, project, cwd, total
+
+
+ANCHOR = local(2026, 12, 15, 13, 0)  # the current window is Dec 8 13:00 to Dec 15 13:00
+SLICES = [
+    slice_row(-8, total=1000),  # last day of the week before
+    slice_row(-7, total=5),  # first day of the current week
+    slice_row(-5, model="gpt-made-up", effort="unknown", harness="other-tool", total=1),
+    slice_row(-1, total=7),  # last day of the current week
+    slice_row(-1, effort="high", harness="pi", project="D--other", cwd=None, total=100),
+    slice_row(0, total=999),  # after the current window
+]
+
 REFRESH = Refresh(
     refreshed_at=local(2026, 11, 13, 14, 35),
     totals=(1_200_000, 384_000, 2_200_000, 18_600_000, 22_384_000),
-    by_day=[(date(2026, 11, 12), 1, 2, 3, 4, 10), (date(2026, 11, 13), 5, 6, 7, 8, 26)],
+    by_slice=(ANCHOR, SLICES),
     by_project=[
         ("D--made-up", "D:\\made\\up", 1_000_000, 0, 0, 0, 1_000_000),
         ("D--other", None, 5, 0, 0, 0, 5),
@@ -141,6 +175,55 @@ class LimitViewTest(unittest.TestCase):
                 self.assertEqual(view[3], line)
 
 
+class WeekTest(unittest.TestCase):
+    def test_title_and_day_labels_are_local_24_hour_times(self):
+        self.assertEqual(week_title(local(2026, 12, 8, 13, 0)), "Dec 8 13:00 \u2013 Dec 15 13:00")
+        self.assertEqual(week_title(local(2026, 12, 28, 9, 5).astimezone(UTC)), "Dec 28 09:05 \u2013 Jan 4 09:05")
+        self.assertEqual(day_label(local(2026, 1, 9, 23, 59)), "Jan 9")
+
+    def test_each_grouping_draws_one_line_per_group_with_a_point_per_day(self):
+        # AID-023: only the shown week's groups, each with its total per day, largest week total first.
+        lines = {
+            "Model + effort": [
+                ("claude-opus-5-5 \u00b7 high", [0, 0, 0, 0, 0, 0, 100]),
+                ("claude-opus-5-5 \u00b7 xhigh", [5, 0, 0, 0, 0, 0, 7]),
+                ("gpt-made-up \u00b7 unknown", [0, 0, 1, 0, 0, 0, 0]),
+            ],
+            "Harness": [
+                ("Pi", [0, 0, 0, 0, 0, 0, 100]),
+                ("Claude Code", [5, 0, 0, 0, 0, 0, 7]),
+                ("other-tool", [0, 0, 1, 0, 0, 0, 0]),
+            ],
+            "Project": [("D--other", [0, 0, 0, 0, 0, 0, 100]), ("D:\\made\\up", [5, 0, 1, 0, 0, 0, 7])],
+        }
+        for group, expected in lines.items():
+            with self.subTest(group=group):
+                self.assertEqual(week_lines(SLICES, 0, group), expected)
+
+    def test_rows_for_one_day_and_one_group_add_up_to_one_point(self):
+        rows = [slice_row(-1, total=7), slice_row(-1, project="D--other", cwd=None, total=5)]  # two projects
+
+        self.assertEqual(week_lines(rows, 0, "Model + effort"), [("claude-opus-5-5 · xhigh", [0] * 6 + [12])])
+
+    def test_earlier_weeks_and_the_oldest_one(self):
+        self.assertEqual(week_lines(SLICES, 1, "Harness"), [("Claude Code", [0, 0, 0, 0, 0, 0, 1000])])
+        self.assertEqual(week_lines(SLICES, 2, "Harness"), [])
+        self.assertEqual(oldest_week(SLICES), 1)
+        self.assertEqual(oldest_week([slice_row(-15)]), 2)
+        self.assertEqual(oldest_week([]), 0)
+        # PR #15 review 1: a row of four zero counts is stored, but it holds no token.
+        self.assertEqual(oldest_week([slice_row(-15, total=0), slice_row(-1)]), 0)
+        self.assertEqual(oldest_week([slice_row(-15, total=0)]), 0)
+        self.assertEqual(oldest_week([slice_row(-15, total=0), slice_row(-9)]), 1)
+
+    def test_the_token_axis_reads_like_the_cards(self):
+        cases = {0: (1, "%g"), 999: (1, "%g"), 1_000: (1_000, "%gK"), 2_500_000: (1_000_000, "%gM")}
+        cases[3 * 10**9] = (10**9, "%gB")
+        for top, unit in cases.items():
+            with self.subTest(top=top):
+                self.assertEqual(axis_unit(top), unit)
+
+
 @unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
 class MainWindowTest(unittest.TestCase):
     def setUp(self):
@@ -169,6 +252,175 @@ class MainWindowTest(unittest.TestCase):
     def tables(self) -> dict[str, QTableWidget]:
         return {table.accessibleName(): table for table in self.window.findChildren(QTableWidget)}
 
+    def chart_parts(self) -> tuple[QChartView, QComboBox, QPushButton, QPushButton]:
+        view = self.window.findChild(QChartView)
+        group = next(box for box in self.window.findChildren(QComboBox) if box.accessibleName() == "Group by")
+        buttons = {button.accessibleName(): button for button in self.window.findChildren(QPushButton)}
+        return view, group, buttons["Previous week"], buttons["Next week"]
+
+    def lines(self) -> list[tuple[str, list[float]]]:
+        chart = self.window.findChild(QChartView).chart()
+        return [(series.name(), [point.y() for point in series.points()]) for series in chart.series()]
+
+    def test_the_tokens_tab_graphs_the_week_by_the_chosen_grouping(self):
+        self.window.show_refresh(REFRESH)
+        view, group, back, forward = self.chart_parts()
+
+        self.assertIn("Dec 8 13:00 \u2013 Dec 15 13:00", self.texts())
+        self.assertEqual(group.currentText(), "Model + effort")  # the default
+        self.assertEqual(
+            self.lines(),
+            [
+                ("claude-opus-5-5 \u00b7 high", [0, 0, 0, 0, 0, 0, 100]),
+                ("claude-opus-5-5 \u00b7 xhigh", [5, 0, 0, 0, 0, 0, 7]),
+                ("gpt-made-up \u00b7 unknown", [0, 0, 1, 0, 0, 0, 0]),
+            ],
+        )
+        days = view.chart().axes(Qt.Orientation.Horizontal)[0].categories()
+        self.assertEqual(days, ["Dec 8", "Dec 9", "Dec 10", "Dec 11", "Dec 12", "Dec 13", "Dec 14"])
+        self.assertEqual(view.accessibleName(), "Tokens per day, Dec 8 13:00 \u2013 Dec 15 13:00, by Model + effort")
+        self.assertFalse(view.isHidden())
+        self.assertNotIn(NO_WEEK_TOKENS, self.texts())
+        for control in (group, back, forward, view):  # reached with Tab, so they work from the keyboard
+            self.assertTrue(control.focusPolicy() & Qt.FocusPolicy.TabFocus)
+
+        group.setCurrentText("Harness")
+
+        self.assertEqual([name for name, _ in self.lines()], ["Pi", "Claude Code", "other-tool"])
+        self.assertEqual(view.accessibleName(), "Tokens per day, Dec 8 13:00 \u2013 Dec 15 13:00, by Harness")
+
+    def test_line_colours_come_from_the_palette_then_repeat_dashed(self):
+        rows = [slice_row(-1, model=f"m{n}", total=10 - n) for n in range(6)]
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, rows)))
+
+        pens = [series.pen() for series in self.window.findChild(QChartView).chart().series()]
+        colours = ["#7c8cff", "#ffb547", "#e8eaf0", "#8b93a7", "#7c8cff", "#ffb547"]
+        self.assertEqual([pen.color().name() for pen in pens], colours)
+        self.assertEqual([pen.style() for pen in pens], [Qt.PenStyle.SolidLine] * 4 + [Qt.PenStyle.DashLine] * 2)
+
+    def test_back_and_forward_step_one_week_and_a_refresh_keeps_the_week(self):
+        self.window.show_refresh(REFRESH)
+        view, group, back, forward = self.chart_parts()
+        self.assertEqual((back.isEnabled(), forward.isEnabled()), (True, False))  # forward stops at the current week
+
+        back.click()
+
+        self.assertIn("Dec 1 13:00 \u2013 Dec 8 13:00", self.texts())
+        # 1000 tokens, drawn on an axis in thousands.
+        self.assertEqual(self.lines(), [("claude-opus-5-5 \u00b7 xhigh", [0, 0, 0, 0, 0, 0, 1])])
+        self.assertEqual(view.chart().axes(Qt.Orientation.Vertical)[0].labelFormat(), "%gK")
+        self.assertEqual((back.isEnabled(), forward.isEnabled()), (False, True))  # back stops at the earliest token
+
+        group.setCurrentText("Project")
+        self.window.show_refresh(REFRESH)  # AID-024: a refresh keeps the week and the grouping
+
+        self.assertEqual(self.lines(), [("D:\\made\\up", [0, 0, 0, 0, 0, 0, 1])])
+
+        forward.click()
+
+        self.assertIn("Dec 8 13:00 \u2013 Dec 15 13:00", self.texts())
+        self.assertEqual((back.isEnabled(), forward.isEnabled()), (True, False))
+
+    def test_lines_rank_by_week_total_not_by_their_peak_day(self):
+        peak = slice_row(-1, harness="pi", total=50)  # the highest day, but 50 in the week
+        steady = [slice_row(-3, total=30), slice_row(-2, total=30)]  # 60 in the week
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [peak, *steady])))
+        self.window.findChild(QComboBox).setCurrentText("Harness")
+
+        self.assertEqual(self.lines(), [("Claude Code", [0, 0, 0, 0, 30, 30, 0]), ("Pi", [0, 0, 0, 0, 0, 0, 50])])
+        pens = [series.pen().color().name() for series in self.window.findChild(QChartView).chart().series()]
+        self.assertEqual(pens, ["#7c8cff", "#ffb547"])  # the first colour goes to the larger week
+
+    def test_a_refresh_with_the_next_weeks_anchor_redraws_the_chosen_week_and_grouping(self):
+        # The weekly reset passed: the anchor moves a week on and the counts change. One week back is now Dec 8 to 15.
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [slice_row(-8, total=4), slice_row(-1, total=5)])))
+        view, group, back, forward = self.chart_parts()
+        group.setCurrentText("Project")
+        back.click()
+        self.assertIn("Dec 1 13:00 \u2013 Dec 8 13:00", self.texts())
+
+        rows = [slice_row(-14, project="D--other", cwd=None, total=3), slice_row(-8, total=6), slice_row(-1, total=100)]
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR + timedelta(days=7), rows)))
+
+        self.assertIn("Dec 8 13:00 \u2013 Dec 15 13:00", self.texts())
+        days = view.chart().axes(Qt.Orientation.Horizontal)[0].categories()
+        self.assertEqual(days, ["Dec 8", "Dec 9", "Dec 10", "Dec 11", "Dec 12", "Dec 13", "Dec 14"])
+        self.assertEqual(self.lines(), [("D:\\made\\up", [0, 0, 0, 0, 0, 0, 6]), ("D--other", [3, 0, 0, 0, 0, 0, 0])])
+        self.assertEqual(group.currentText(), "Project")
+        self.assertEqual((back.isEnabled(), forward.isEnabled()), (False, True))  # still one week back
+
+    def test_two_days_that_start_on_one_date_keep_a_label_each(self):
+        # A clock change can start two 24-hour days on one date, and the axis drops a repeated label.
+        real = window_module.day_label
+
+        def ninth_reads_as_eighth(moment: datetime) -> str:
+            return "Dec 8" if moment.astimezone().day == 9 else real(moment)
+
+        with mock.patch.object(window_module, "day_label", ninth_reads_as_eighth):
+            self.window.show_refresh(REFRESH)
+
+        days = self.window.findChild(QChartView).chart().axes(Qt.Orientation.Horizontal)[0].categories()
+        self.assertEqual(days, ["Dec 8", "Dec 8\u200b", "Dec 10", "Dec 11", "Dec 12", "Dec 13", "Dec 14"])
+
+    def test_previous_week_stops_at_the_first_token_not_at_a_zero_count_row(self):
+        # PR #15 review 1: a row of four zero counts sent Previous week into empty weeks before the first token.
+        _, _, back, _ = self.chart_parts()
+        cases = (
+            ([slice_row(-15, total=0), slice_row(-1)], False),
+            ([slice_row(-15, total=0)], False),
+            ([slice_row(-15, total=0), slice_row(-9)], True),  # an older week with tokens
+        )
+        for rows, enabled in cases:
+            with self.subTest(rows=rows):
+                self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, rows)))
+                self.assertEqual(back.isEnabled(), enabled)
+
+    def test_before_any_refresh_the_week_ends_now_and_has_no_tokens(self):
+        # The worker sends now as the anchor when there is no weekly reading (AID-022); before a refresh, so does this.
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return local(2026, 12, 15, 9, 30)
+
+        with mock.patch.object(window_module, "datetime", Clock):
+            self.window.show_failure("OSError")
+
+        view, _, back, forward = self.chart_parts()
+        self.assertIn("Dec 8 09:30 \u2013 Dec 15 09:30", self.texts())
+        self.assertIn(NO_WEEK_TOKENS, self.texts())
+        self.assertTrue(view.isHidden())
+        self.assertEqual((back.isEnabled(), forward.isEnabled()), (False, False))
+
+    def test_the_legend_shows_a_name_from_a_session_file_as_written(self):
+        # PR #15 review 1: the legend reads its text as rich text, so markup in a model name was drawn, not shown.
+        self.window.findChild(QTabWidget).setCurrentIndex(2)  # the Tokens tab, so the legend has room
+        self.window.show()
+        self.addCleanup(self.window.close)
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [slice_row(-1, model="made-up <b>model</b>")])))
+        APP.processEvents()
+
+        view, group, _, _ = self.chart_parts()
+        drawn = {item.toPlainText() for item in view.scene().items() if isinstance(item, QGraphicsTextItem)}
+        self.assertIn("made-up <b>model</b> · xhigh", drawn)
+        self.assertEqual(group.count(), 3)  # the grouping itself is untouched
+
+    def test_a_week_with_no_tokens_says_so(self):
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [slice_row(-30)])))
+
+        view, _, back, _ = self.chart_parts()
+        self.assertIn(NO_WEEK_TOKENS, self.texts())
+        self.assertTrue(view.isHidden())
+        self.assertEqual(self.lines(), [])
+        self.assertTrue(back.isEnabled())  # an earlier week has tokens
+
+    def test_the_tokens_tab_keeps_the_token_total_card(self):
+        self.window.show_refresh(REFRESH)
+
+        cards = [frame for frame in self.window.findChildren(QFrame) if frame.accessibleName() == "Token totals"]
+        self.assertEqual(len(cards), 2)  # Home and Tokens
+        for card in cards:
+            self.assertEqual([label.text() for label in card.findChildren(QLabel, "bigValue")], ["22.4M"])
+
     def test_a_refresh_fills_every_page(self):
         self.window.show_refresh(REFRESH)
         texts = self.texts()
@@ -179,8 +431,7 @@ class MainWindowTest(unittest.TestCase):
         self.assertIn(banner_text(2, False), texts)
 
         tables = self.tables()
-        days = tables["Tokens by day"]
-        self.assertEqual([days.item(0, column).text() for column in range(6)], ["2026-11-13", "5", "6", "7", "8", "26"])
+        self.assertEqual(list(tables), ["Projects"])  # the Tokens tab's day table is gone
         projects = tables["Projects"]
         self.assertEqual(projects.rowCount(), 2)
         self.assertEqual(projects.item(0, 0).text(), "D:\\made\\up")

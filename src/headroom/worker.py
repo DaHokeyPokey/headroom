@@ -4,7 +4,7 @@ import hashlib
 import logging
 import os
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 
@@ -19,6 +19,7 @@ from headroom.sessions import READ_RULES, project_folder_name, project_name, rea
 log = logging.getLogger(__name__)
 
 REFRESH_MS = 60_000
+WEEK = timedelta(days=7)
 PI_FOLDER = "pi"  # Pi's sessions are archived here, so no archived Claude Code file moves (AID-015)
 
 
@@ -27,7 +28,7 @@ class Refresh(NamedTuple):
 
     refreshed_at: datetime | None  # UTC; the token cards' last-updated time (D-030), None before a good token read
     totals: tuple[int, int, int, int, int]  # as store.token_totals
-    by_day: list  # as store.tokens_by_day
+    by_slice: tuple[datetime, list]  # (anchor, rows): store.tokens_by_slice from that anchor, always read together
     by_project: list  # as store.tokens_by_project
     limits: dict[str, LimitReading | None]
     limit_file_state: str  # LimitTracker.file_state
@@ -61,7 +62,7 @@ class RefreshWorker(QObject):
         self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
         self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
-        self._tokens: tuple | None = None  # the last good token read: (time, totals, by day, by project)
+        self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by project)
 
     @Slot()
     def start(self) -> None:
@@ -125,19 +126,30 @@ class RefreshWorker(QObject):
             _, copy_failures = archive_sessions(self._source, self._archive)
             copy_failures += self._archive_pi()
             self._read_archive()
-            con = self._con
-            self._tokens = (
-                datetime.now(UTC), store.token_totals(con), store.tokens_by_day(con), store.tokens_by_project(con)
-            )
         except Exception as exc:  # limits have their own file, so an archive failure must not stop them (review 4)
             log.error("Archive refresh failed: %s", type(exc).__name__)
             archive_error = type(exc).__name__
-        refreshed_at, totals, by_day, by_project = self._tokens or (None, (0, 0, 0, 0, 0), [], [])
+        # After the copy, which a failing limit read must not stop: Claude Code deletes its old session files. The
+        # weekly reset anchors the token slices (AID-022).
         limits = self._limits.refresh()
+        anchor = _week_end(limits["seven_day"], datetime.now(UTC))
+        if archive_error is None:
+            try:
+                con = self._con
+                self._tokens = (
+                    datetime.now(UTC),
+                    store.token_totals(con),
+                    (anchor, store.tokens_by_slice(con, anchor)),
+                    store.tokens_by_project(con),
+                )
+            except Exception as exc:  # as above: the last good token read stays
+                log.error("Archive refresh failed: %s", type(exc).__name__)
+                archive_error = type(exc).__name__
+        refreshed_at, totals, by_slice, by_project = self._tokens or (None, (0, 0, 0, 0, 0), (anchor, []), [])
         return Refresh(
             refreshed_at=refreshed_at,
             totals=totals,
-            by_day=by_day,
+            by_slice=by_slice,
             by_project=by_project,
             limits=limits,
             limit_file_state=self._limits.file_state,
@@ -223,6 +235,17 @@ class RefreshWorker(QObject):
             raise
         self._seen, self._problems, self._rebuild, self._legacy_rows = seen, problems, False, False
         log.info("Read %d archived session file(s)", len(changed))
+
+
+def _week_end(weekly: LimitReading | None, now: datetime) -> datetime:
+    """The end of the current weekly window: the weekly reset, moved on by whole weeks while it is not after now
+    (D-026 keeps showing a passed reading), or now before any weekly reading (AID-022)."""
+    if weekly is None:
+        return now
+    end = weekly.resets_at
+    while end <= now:
+        end += WEEK
+    return end
 
 
 def _version(path: Path) -> tuple[int, int]:
