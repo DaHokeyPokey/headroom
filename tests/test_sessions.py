@@ -379,7 +379,8 @@ class ReadPiRowsTest(unittest.TestCase):
     def test_lines_without_tokens_are_skipped_and_not_counted(self):
         no_usage = pi_message("e2")
         del no_usage["message"]["usage"]
-        tool_result = pi_message("e3", role="toolResult", nestedCalls=[{"input": 5}])  # pending: not counted yet
+        # AID-016: a toolResult's usage is a subagent's, whose own session file is counted.
+        tool_result = pi_message("e3", role="toolResult", nestedCalls=[{"input": 5}])
 
         result = self.read(
             pi_header(),

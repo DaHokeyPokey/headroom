@@ -376,7 +376,7 @@ class RefreshWorkerTest(unittest.TestCase):
 
         def one_failed(source, archive):
             copied, _ = real(source, archive)
-            return copied, int(source == self.source)  # a Claude Code file; the Pi folder is not there
+            return copied, 1
 
         with mock.patch.object(worker_module, "archive_sessions", one_failed):
             self.worker.run_cycle()
@@ -394,7 +394,7 @@ class RefreshWorkerTest(unittest.TestCase):
 
         def one_failed(source, archive):
             copied, _ = real(source, archive)
-            return copied, int(source == self.source)  # a Claude Code file; the Pi folder is not there
+            return copied, 1
 
         with (
             mock.patch.object(worker_module, "archive_sessions", one_failed),
@@ -553,8 +553,8 @@ class RefreshWorkerTest(unittest.TestCase):
         main = threading.get_ident()
         self.assertEqual(len(catcher.results), 1)
         self.assertEqual(catcher.results[0].totals, (10, 20, 30, 40, 100))
-        self.assertEqual(len(work_threads), 2)  # Claude Code's sessions, then Pi's
-        self.assertNotIn(main, work_threads)
+        self.assertEqual(len(work_threads), 1)
+        self.assertNotEqual(work_threads[0], main)
         self.assertEqual(catcher.thread_id, main)
 
     def stored(self, sql: str) -> list:
@@ -620,6 +620,66 @@ class RefreshWorkerTest(unittest.TestCase):
         stored = again._con.execute("SELECT DISTINCT harness, effort FROM token_usage").fetchall()
         self.assertEqual(stored, [("claude-code", "unknown")])
         self.assertEqual({path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}, archived)
+
+    def test_an_entry_copied_into_a_forked_pi_session_counts_once(self):
+        # A fork copies earlier entries with the same id and timestamp, which are their key (AID-013).
+        self.write_pi(pi_header(), pi_message())
+        fork = self.pi_session.with_name("2026-11-11_pi-sess-2.jsonl")
+        lines = (pi_header("pi-sess-2"), pi_message(), pi_message("e2"))
+        fork.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].totals, (2, 4, 6, 8, 20))
+
+    def test_no_pi_sessions_folder_means_no_pi_copy_and_no_warning(self):
+        # AID-018: Pi is not installed, so there is nothing to copy and nothing to warn about every minute.
+        self.write_session(assistant())
+
+        with (
+            mock.patch.object(worker_module, "archive_sessions", wraps=worker_module.archive_sessions) as copy,
+            self.assertNoLogs(archive_module.log, "WARNING"),
+        ):
+            self.worker.run_cycle()
+
+        self.assertEqual([call.args[0] for call in copy.call_args_list], [self.source])
+        self.assertEqual((self.results[-1].copy_failures, self.results[-1].totals[-1]), (0, 100))
+
+    def test_a_broken_link_for_the_pi_sessions_folder_is_refused(self):
+        # AID-018: a link whose target is gone still exists, so the copier's link check refuses and counts it.
+        gone = self.root / "gone"
+        gone.mkdir()
+        self.pi_source.parent.mkdir(parents=True)
+        make_dir_link(gone, self.pi_source)
+        gone.rmdir()
+
+        with self.assertLogs(archive_module.log, "WARNING"):
+            self.worker.run_cycle()
+
+        self.assert_nothing_from_pi(1)
+
+    def test_a_linked_app_folder_is_refused_for_pi_sessions_too(self):
+        # AID-017: the Pi run's own root checks stop at the archive folder, so the app folder above it is checked too.
+        self.write_session(assistant())
+        self.write_pi(pi_header(), pi_message())
+        real_app = self.root / "elsewhere"
+        real_app.mkdir()
+        make_dir_link(real_app, self.root / "linked-app")
+        linked = RefreshWorker(
+            self.source, self.pi_source, self.root / "linked-app" / "archive", self.root / "db" / "usage.duckdb",
+            self.status_path,
+        )
+        self.addCleanup(linked.stop)
+        results = []
+        linked.refreshed.connect(results.append)
+
+        with self.assertLogs("headroom", "WARNING") as logs:
+            linked.run_cycle()
+
+        [result] = results
+        self.assertEqual(result.copy_failures, 2)  # Claude Code's run and Pi's each refuse it
+        self.assertEqual(list(real_app.iterdir()), [])
+        self.assertIn("WARNING:headroom.worker:Archive skipped: linked-app is a link", logs.output)
 
     def pi_elsewhere(self, folder: Path) -> Path:
         """A Pi sessions tree outside ~/.pi, for a link to point at."""

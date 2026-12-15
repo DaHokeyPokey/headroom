@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from headroom import store
 from headroom.archive import archive_sessions
 from headroom.limits import LimitReading, LimitTracker
-from headroom.paths import is_link_entry
+from headroom.paths import is_link, is_link_entry
 from headroom.sessions import READ_RULES, project_folder_name, read_pi_rows, read_token_rows
 
 log = logging.getLogger(__name__)
@@ -123,7 +123,7 @@ class RefreshWorker(QObject):
                 _require_archive(self._archive)
             # Set before the scan, so a failed scan still shows that the copy was incomplete (PR #3 review 5).
             _, copy_failures = archive_sessions(self._source, self._archive)
-            copy_failures += archive_sessions(self._pi_source, self._archive / PI_FOLDER)[1]
+            copy_failures += self._archive_pi()
             self._read_archive()
             con = self._con
             self._tokens = (
@@ -145,6 +145,18 @@ class RefreshWorker(QObject):
             archive_error=archive_error,
             copy_failures=copy_failures,
         )
+
+    def _archive_pi(self) -> int:
+        """Copy Pi's sessions into archive/pi, as archive_sessions. Returns the failures."""
+        # Pi is not installed (AID-018). A broken link still exists, so archive_sessions refuses and counts it.
+        if not os.path.lexists(self._pi_source):
+            return 0
+        # archive_sessions checks only archive/pi and archive above its target, so the app folder is checked here
+        # (AID-017).
+        if is_link(self._archive.parent):
+            log.warning("Archive skipped: %s is a link", self._archive.parent.name)
+            return 1
+        return archive_sessions(self._pi_source, self._archive / PI_FOLDER)[1]
 
     def _read_archive(self) -> None:
         """Read new or changed archived files into the database, or raise."""
