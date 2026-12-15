@@ -32,10 +32,9 @@ class StoreTest(unittest.TestCase):
 
     def test_tables_match_the_plan(self):
         self.assertEqual(self.columns("token_usage"), list(TokenRow._fields))
-        self.assertEqual(
-            self.columns("limit_snapshot"),
-            ["captured_at", "window", "used_percentage", "resets_at", "last_seen_at", "id"],
-        )
+        limit_columns = ["captured_at", "window", "used_percentage", "resets_at", "last_seen_at", "id"]
+        self.assertEqual(self.columns("limit_snapshot"), limit_columns)
+        self.assertEqual(self.columns("codex_limit_snapshot"), limit_columns)  # D-083
         self.assertEqual(self.columns("project"), ["project", "cwd"])
         self.assertEqual(self.columns("archived_file"), ["path", "mtime_ns", "size", "problems", "rules", "digest"])
 
@@ -259,8 +258,9 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(touched, [(55.0,)])
 
     def test_unknown_limit_window_is_rejected(self):
-        with self.assertRaises(duckdb.ConstraintException):
-            store.add_limit_reading(self.con, T0, "monthly", 1.0, T0)
+        for table in ("limit_snapshot", "codex_limit_snapshot"):
+            with self.subTest(table=table), self.assertRaises(duckdb.ConstraintException):
+                store.add_limit_reading(self.con, T0, "monthly", 1.0, T0, table)
 
     def test_reopening_keeps_data(self):
         store.add_token_rows(self.con, [row()])

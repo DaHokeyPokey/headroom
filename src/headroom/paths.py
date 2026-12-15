@@ -31,8 +31,13 @@ def claude_projects_dir() -> Path:
 
 
 def pi_sessions_dir() -> Path:
-    """Pi Agent's session files. In ~/.pi the app reads nothing else, and never auth.json (D-067)."""
+    """Pi Agent's session files. In ~/.pi the app reads only these and codex_limit_file, never auth.json (D-067)."""
     return Path.home() / ".pi" / "agent" / "sessions"
+
+
+def codex_limit_file() -> Path:
+    """Codex's limits, saved by the companion pi/codex-limit-file.js (D-070). Never auth.json."""
+    return Path.home() / ".pi" / "agent" / "codex-limit-last.json"
 
 
 def app_data_dir() -> Path:
