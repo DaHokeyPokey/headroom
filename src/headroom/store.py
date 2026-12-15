@@ -138,12 +138,13 @@ def tokens_by_day(
 ) -> list[tuple[date, str, str, str, str, str | None, int, int, int, int, int]]:
     """Per local calendar day, model, effort, harness, and project with its cwd if known: the same five sums as
     token_totals (AID-028). Ordered by day, then the rest."""
-    # A time up to 9999-12-31 UTC is valid (sessions._utc), but ahead of UTC its day can fall in year 10000, which
-    # DuckDB returns as text since Python's date stops at 9999. Such a day is left out (PR #16 review 1).
+    # Any time in years 1 to 9999 UTC is valid (sessions._utc), but its local day can fall in year 0 west of UTC or
+    # in year 10000 east of it. DuckDB returns such a day as text, since Python's date holds years 1 to 9999 only,
+    # so it is left out here; the other queries still count it (PR #16 reviews 1 and 2).
     return con.execute(
         f"SELECT CAST(t.timestamp AS DATE), t.model, t.effort, t.harness, t.project, p.cwd, {SUMS}"
         " FROM token_usage t LEFT JOIN project p ON p.project = t.project"
-        " WHERE CAST(t.timestamp AS DATE) <= DATE '9999-12-31' GROUP BY ALL ORDER BY ALL"
+        " WHERE CAST(t.timestamp AS DATE) BETWEEN DATE '0001-01-01' AND DATE '9999-12-31' GROUP BY ALL ORDER BY ALL"
     ).fetchall()
 
 
