@@ -818,6 +818,30 @@ class RefreshWorkerTest(unittest.TestCase):
         for table in ("token_usage", "project", "archived_file"):  # no row or column holds message text
             self.assertNotIn(SECRET, repr(self.stored(f"SELECT COLUMNS(*)::VARCHAR FROM {table}")))  # no pytz needed
 
+    def test_a_pi_archive_folder_renamed_in_letter_case_is_still_read_as_pi(self):
+        # PR #18 review 2 (R2-M): after the rename the scan gives Pi, and a check made for "pi" alone read Pi's file as
+        # Claude Code's: no rows, but saved as read, so 100 tokens stayed where 110 belong, even after idle refreshes.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        self.worker.run_cycle()
+        self.worker.stop()
+        (self.archive / "pi").rename(self.archive / "Pi")
+        again, results = self.restart()
+
+        again.start()  # no session changed in either tool
+        again.run_cycle()  # an idle refresh
+        again.stop()
+        rebuilt, rebuilt_results = self.restart()
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            rebuilt.start()
+
+        for result in (*results, *rebuilt_results):
+            self.assertIsNone(result.archive_error)
+            self.assertEqual(result.totals, (11, 22, 33, 44, 110))
+            self.assertEqual(result.by_project, [(KEY, "D:\\made\\up", 11, 22, 33, 44, 110)])
+            self.assertEqual({harness for _, _, _, harness, *_ in result.by_day}, {"claude-code", "pi"})
+        self.assertEqual(len(results), 2)
+
     def claude_file(self, name: str, cwd: str | None, *ids: str, folder: str = "D--work-app") -> Path:
         """Append one made-up response per ID to a Claude Code session file, its lines recorded in cwd, or in no cwd
         when it is None."""

@@ -245,7 +245,7 @@ class RefreshWorker(QObject):
                 store.clear_token_rows(self._con)
             for path, version in changed:
                 rel = path.relative_to(self._archive)
-                pi = rel.parts[0] == PI_FOLDER
+                pi = _pi_folder(rel.parts[0])
                 parsed = read_pi_rows(path) if pi else read_token_rows(self._archive, path)
                 rows = parsed.rows
                 if not pi and parsed.cwd is None:
@@ -277,18 +277,25 @@ class RefreshWorker(QObject):
         return {
             path: recorded_cwd(self._archive, path, version[1])
             for path, version in files
-            if path.relative_to(self._archive).parts[0] != PI_FOLDER
+            if not _pi_folder(path.relative_to(self._archive).parts[0])
         }
 
     def _earlier_cwds(self, changed: list[tuple[Path, tuple[int, int]]]) -> dict[Path, str | None]:
         """The recorded cwd, as last read, of every file read before in the Claude Code folders the changed files are
         in: kept from earlier refreshes, or after a restart read from the archive up to the size read then."""
-        folders = {path.relative_to(self._archive).parts[0] for path, _ in changed} - {PI_FOLDER}
+        folders = {path.relative_to(self._archive).parts[0] for path, _ in changed}
+        folders = {folder for folder in folders if not _pi_folder(folder)}
         return {
             path: self._cwds[path] if path in self._cwds else recorded_cwd(self._archive, path, size)
             for path, (_, size, _) in self._seen.items()
             if folders and path.relative_to(self._archive).parts[0] in folders
         }
+
+
+def _pi_folder(folder: str) -> bool:
+    """True for the archive's Pi folder in any letter case: Windows matches a folder renamed only in case to its
+    checkpoints, and the scan gives the new spelling (PR #18 review 2)."""
+    return folder.lower() == PI_FOLDER
 
 
 def _projects(archive: Path, cwds: dict[Path, str | None]) -> dict[Path, str]:
