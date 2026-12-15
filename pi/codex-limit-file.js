@@ -78,7 +78,10 @@ export default function (pi) {
       }
       if (existing && !existing.isFile()) return;
       // Compared with the file itself, not this session's last write: other Pi sessions write the same file. Only a
-      // file the size of the new text can match, so a larger one is never read.
+      // file the size of the new text can match, so a larger one is never read. This skips duplicates on a best-effort
+      // basis only: each replacement is atomic, but the comparison and the replacement together are not, so two Pi
+      // processes can both see the old file and write the same update. That costs only a duplicate write, which
+      // Headroom treats as the same reading seen again.
       const bytes = Buffer.from(text);
       if (existing?.size === bytes.length && holds(destination, bytes)) return;
       // A new name each time, created only if nothing is there yet ("wx"), so a file or link already at that name
