@@ -654,6 +654,25 @@ class MainWindowTest(unittest.TestCase):
                     box.setCurrentText(text)
                 self.assertEqual(self.shown(), expected)
 
+    def test_projects_with_equal_totals_sort_by_folder_name(self):
+        # PR #16 review 1: as store.tokens_by_project, by folder name and not by the label. D--b's cwd is known, so
+        # its label "D:\b" sorts after "D--c"; each arrives after D--c, so the arrival order would not do either.
+        later, earlier = {"project": "D--c", "cwd": None}, {"project": "D--b", "cwd": "D:\\b"}
+        totals = lambda: [(label, total) for label, total, _ in self.shown()]
+        self.window.show_refresh(REFRESH._replace(by_day=[day_row(15, **later), day_row(15, **earlier)]))
+        self.assertEqual(totals(), [("D:\\b", "10"), ("D--c", "10")])
+
+        rows = [
+            day_row(15, **later),
+            day_row(15, harness="pi", counts=(100, 0, 0, 0), **later),
+            day_row(15, **earlier),
+            day_row(15, harness="pi", counts=(50, 0, 0, 0), **earlier),
+        ]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+        self.assertEqual(totals(), [("D--c", "110"), ("D:\\b", "60")])
+        self.filters()[2].setCurrentText("Claude Code")  # equal once Pi's tokens are left out
+        self.assertEqual(totals(), [("D:\\b", "10"), ("D--c", "10")])
+
     def test_filters_that_match_nothing_say_so(self):
         self.window.show_refresh(REFRESH)
         _, effort, harness = self.filters()
