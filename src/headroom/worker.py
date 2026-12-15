@@ -33,6 +33,8 @@ class Refresh(NamedTuple):
     by_project: list  # as store.tokens_by_project
     limits: dict[str, LimitReading | None]
     limit_file_state: str  # LimitTracker.file_state
+    codex_limits: dict[str, LimitReading | None]  # Codex's, from Pi's codex-limit-last.json (D-070)
+    codex_file_state: str  # the Codex LimitTracker's file_state
     format_problems: int  # lines across the archive that failed the format check (D-022)
     archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
     copy_failures: int = 0  # Claude Code and Pi folders or files not listed or copied, summed from archive_sessions
@@ -46,7 +48,7 @@ class RefreshWorker(QObject):
     failed = Signal(str)  # the error type only: an error message could quote file contents
 
     def __init__(
-        self, source: Path, pi_source: Path, archive: Path, db_path: Path, status_path: Path,
+        self, source: Path, pi_source: Path, archive: Path, db_path: Path, status_path: Path, codex_path: Path,
         interval_ms: int = REFRESH_MS,
     ):
         super().__init__()
@@ -55,10 +57,12 @@ class RefreshWorker(QObject):
         self._archive = archive
         self._db_path = db_path
         self._status_path = status_path
+        self._codex_path = codex_path
         self._interval_ms = interval_ms
         self._timer: QTimer | None = None
         self._con = None
         self._limits: LimitTracker | None = None
+        self._codex_limits: LimitTracker | None = None
         self._seen: dict[Path, tuple[int, int, str | None]] = {}  # archived file -> (modified ns, size, digest)
         self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
@@ -93,11 +97,13 @@ class RefreshWorker(QObject):
         self.refreshed.emit(result)
 
     def _open(self) -> None:
-        """Open the database, limit tracker, and saved file state on the worker's thread. Nothing is kept unless
+        """Open the database, limit trackers, and saved file state on the worker's thread. Nothing is kept unless
         all of it succeeds, so a failure is retried in full on the next tick."""
         con = store.connect(self._db_path)
         try:
             limits = LimitTracker(con, self._status_path)
+            # ~/.pi is checked too, as for Pi's sessions: nothing below a linked ~/.pi is read (PR #13 review 2).
+            codex_limits = LimitTracker(con, self._codex_path, "codex_limit_snapshot", 2)
             saved = store.read_files(con)
             # A database from before archived_file (D-048) has rows but no checkpoints to show what the archive held,
             # so a missing or linked archive would look empty and the rebuild would drop rows (PR #3 review 5).
@@ -105,7 +111,7 @@ class RefreshWorker(QObject):
         except Exception:
             con.close()
             raise
-        self._con, self._limits, self._legacy_rows = con, limits, legacy_rows
+        self._con, self._limits, self._codex_limits, self._legacy_rows = con, limits, codex_limits, legacy_rows
         # Rules can change how a response is keyed, and an upsert never removes the old row, so files read under
         # other rules mean the token rows are rebuilt from the archive (D-049), by the first refresh that commits.
         # So do no checkpoints: a database from before archived_file (D-048) can hold rows the archive no longer
@@ -133,6 +139,7 @@ class RefreshWorker(QObject):
         # After the copy, which a failing limit read must not stop: Claude Code deletes its old session files. The
         # weekly reset anchors the token slices (AID-022).
         limits = self._limits.refresh()
+        codex_limits = self._codex_limits.refresh()
         anchor = _week_end(limits["seven_day"], datetime.now(UTC))
         if archive_error is None:
             try:
@@ -157,6 +164,8 @@ class RefreshWorker(QObject):
             by_project=by_project,
             limits=limits,
             limit_file_state=self._limits.file_state,
+            codex_limits=codex_limits,
+            codex_file_state=self._codex_limits.file_state,
             format_problems=sum(self._problems.values()),
             archive_error=archive_error,
             copy_failures=copy_failures,

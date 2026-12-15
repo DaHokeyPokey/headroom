@@ -32,6 +32,18 @@ GOOD = {
     "seven_day": LimitReading(WRITTEN, 31.0, datetime.fromtimestamp(WEEK_RESET, UTC)),
 }
 
+# A made-up codex-limit-last.json, as pi/codex-limit-file.js writes it (D-081).
+CODEX = {
+    "rate_limits": {
+        "five_hour": {"used_percentage": 42, "resets_at": 1797300600},
+        "seven_day": {"used_percentage": 12, "resets_at": 1797883200},
+    }
+}
+CODEX_GOOD = {
+    "five_hour": LimitReading(WRITTEN, 42.0, datetime.fromtimestamp(1797300600, UTC)),
+    "seven_day": LimitReading(WRITTEN, 12.0, datetime.fromtimestamp(1797883200, UTC)),
+}
+
 
 class LimitTrackerTest(unittest.TestCase):
     def setUp(self):
@@ -42,12 +54,55 @@ class LimitTrackerTest(unittest.TestCase):
         self.addCleanup(self.con.close)
         self.tracker = LimitTracker(self.con, self.path)
 
-    def write(self, data, written=WRITTEN):
-        self.path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
-        os.utime(self.path, (written.timestamp(), written.timestamp()))
+    def write(self, data, written=WRITTEN, path=None):
+        path = path or self.path
+        path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        os.utime(path, (written.timestamp(), written.timestamp()))
 
-    def snapshot_count(self):
-        return self.con.execute("SELECT count(*) FROM limit_snapshot").fetchone()[0]
+    def snapshot_count(self, table="limit_snapshot"):
+        return self.con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+    def test_codex_and_claude_readings_are_kept_apart_and_each_survives_a_restart(self):
+        # D-083: Codex readings go in their own table, so neither agent's rows change the other's.
+        codex_path = self.path.with_name("codex-limit-last.json")
+        codex = LimitTracker(self.con, codex_path, "codex_limit_snapshot")
+        self.write(status())
+        self.write(CODEX, path=codex_path)
+
+        self.assertEqual(self.tracker.refresh(), GOOD)
+        self.assertEqual(codex.refresh(), CODEX_GOOD)
+        self.assertEqual((self.snapshot_count(), self.snapshot_count("codex_limit_snapshot")), (2, 2))
+
+        later = datetime(2026, 11, 11, 11, 0, tzinfo=UTC)
+        self.write(status(five=18), written=later)
+        self.tracker.refresh()
+        self.assertEqual((self.snapshot_count(), self.snapshot_count("codex_limit_snapshot")), (3, 2))
+        self.write({"rate_limits": {"seven_day": {"used_percentage": 13, "resets_at": 1797883200}}}, later, codex_path)
+        codex.refresh()
+        self.assertEqual((self.snapshot_count(), self.snapshot_count("codex_limit_snapshot")), (3, 3))
+
+        self.path.unlink()
+        codex_path.unlink()
+        claude_again = LimitTracker(self.con, self.path)
+        codex_again = LimitTracker(self.con, codex_path, "codex_limit_snapshot")
+
+        claude = {"five_hour": LimitReading(later, 18.0, GOOD["five_hour"].resets_at),
+                  "seven_day": GOOD["seven_day"]._replace(updated_at=later)}  # seen again in the later file
+        codex_week = LimitReading(later, 13.0, CODEX_GOOD["seven_day"].resets_at)
+        self.assertEqual(claude_again.refresh(), claude)
+        self.assertEqual(codex_again.refresh(), {**CODEX_GOOD, "seven_day": codex_week})
+
+    def test_a_linked_pi_folder_above_the_codex_files_folder_is_refused(self):
+        # As for Pi's sessions (PR #13 review 2): nothing below a linked ~/.pi is read, so ~/.pi is checked too.
+        real = self.path.parent / "real-pi"
+        (real / "agent").mkdir(parents=True)
+        self.write(CODEX, path=real / "agent" / "codex-limit-last.json")
+        linked = self.path.parent / ".pi"
+        make_dir_link(real, linked)
+        tracker = LimitTracker(self.con, linked / "agent" / "codex-limit-last.json", "codex_limit_snapshot", 2)
+
+        self.assertEqual(tracker.refresh(), {"five_hour": None, "seven_day": None})
+        self.assertEqual(tracker.file_state, "refused")
 
     def test_valid_data_returns_both_windows(self):
         self.write(status())

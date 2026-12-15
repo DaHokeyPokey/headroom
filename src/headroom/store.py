@@ -40,6 +40,16 @@ CREATE TABLE IF NOT EXISTS limit_snapshot (
     -- Storage order. File times can tie or go backwards, so "latest" never relies on them.
     id BIGINT PRIMARY KEY DEFAULT nextval('limit_snapshot_order')
 );
+-- Codex's readings from Pi (D-083): limit_snapshot's columns in their own table, as its CHECK cannot be widened.
+CREATE SEQUENCE IF NOT EXISTS codex_limit_snapshot_order;
+CREATE TABLE IF NOT EXISTS codex_limit_snapshot (
+    captured_at TIMESTAMPTZ NOT NULL,
+    "window" VARCHAR NOT NULL CHECK ("window" IN ('five_hour', 'seven_day')),
+    used_percentage DOUBLE NOT NULL,
+    resets_at TIMESTAMPTZ NOT NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    id BIGINT PRIMARY KEY DEFAULT nextval('codex_limit_snapshot_order')
+);
 CREATE TABLE IF NOT EXISTS project (
     project VARCHAR PRIMARY KEY,
     cwd VARCHAR NOT NULL
@@ -186,30 +196,36 @@ def clear_token_rows(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def add_limit_reading(
-    con: duckdb.DuckDBPyConnection, captured_at: datetime, window: str, used_percentage: float, resets_at: datetime
+    con: duckdb.DuckDBPyConnection, captured_at: datetime, window: str, used_percentage: float, resets_at: datetime,
+    table: str = "limit_snapshot",
 ) -> None:
-    """Store a changed reading. captured_at is when the value changed; last_seen_at starts there too."""
+    """Store a changed reading. captured_at is when the value changed; last_seen_at starts there too.
+    table is limit_snapshot (Claude) or codex_limit_snapshot (D-083), never outside input."""
     con.execute(
-        'INSERT INTO limit_snapshot (captured_at, "window", used_percentage, resets_at, last_seen_at)'
+        f'INSERT INTO {table} (captured_at, "window", used_percentage, resets_at, last_seen_at)'
         " VALUES (?, ?, ?, ?, ?)",
         [captured_at, window, used_percentage, resets_at, captured_at],
     )
 
 
-def touch_limit_reading(con: duckdb.DuckDBPyConnection, window: str, seen_at: datetime) -> None:
+def touch_limit_reading(
+    con: duckdb.DuckDBPyConnection, window: str, seen_at: datetime, table: str = "limit_snapshot"
+) -> None:
     """The newest reading was seen again unchanged: move only its last_seen_at, so history stays one row per change."""
     con.execute(
-        'UPDATE limit_snapshot SET last_seen_at = ? WHERE id = (SELECT max(id) FROM limit_snapshot WHERE "window" = ?)',
+        f'UPDATE {table} SET last_seen_at = ? WHERE id = (SELECT max(id) FROM {table} WHERE "window" = ?)',
         [seen_at, window],
     )
 
 
-def latest_limit_reading(con: duckdb.DuckDBPyConnection, window: str) -> tuple[datetime, float, datetime] | None:
+def latest_limit_reading(
+    con: duckdb.DuckDBPyConnection, window: str, table: str = "limit_snapshot"
+) -> tuple[datetime, float, datetime] | None:
     """The newest reading for one window: last_seen_at, used_percentage, resets_at."""
     # Read back as UTC wall time: returning TIMESTAMPTZ values to Python would need the pytz package.
     found = con.execute(
         "SELECT last_seen_at AT TIME ZONE 'UTC', used_percentage, resets_at AT TIME ZONE 'UTC'"
-        ' FROM limit_snapshot WHERE "window" = ? ORDER BY id DESC LIMIT 1',
+        f' FROM {table} WHERE "window" = ? ORDER BY id DESC LIMIT 1',
         [window],
     ).fetchone()
     if found is None:

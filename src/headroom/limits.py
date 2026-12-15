@@ -1,7 +1,8 @@
-"""Read the 5-hour and weekly limits from Claude Code's statusline-last.json.
+"""Read the 5-hour and weekly limits from a limit file: Claude Code's ~/.claude/statusline-last.json, or Codex's
+~/.pi/agent/codex-limit-last.json, which pi/codex-limit-file.js writes in the same rate_limits shape (D-081).
 
-statusline.js saves that file with a plain write, so a read can land mid-write.
-Anything that is not a valid reading keeps the last good one.
+statusline.js saves its file with a plain write, so a read can land mid-write. Anything that is not a valid
+reading keeps the last good one. Each file's readings go in their own table (D-083).
 """
 
 import json
@@ -19,7 +20,7 @@ WINDOWS = ("five_hour", "seven_day")
 
 
 class LimitReading(NamedTuple):
-    updated_at: datetime  # when Claude Code last wrote the status file, so the stamp shows the data's age (D-030)
+    updated_at: datetime  # when the limit file was last written, so the stamp shows the data's age (D-030)
     used_percentage: float
     resets_at: datetime
 
@@ -27,14 +28,17 @@ class LimitReading(NamedTuple):
 class LimitTracker:
     """Holds the last good reading per window and records a snapshot when a value changes."""
 
-    def __init__(self, con: duckdb.DuckDBPyConnection, path: Path):
+    def __init__(self, con: duckdb.DuckDBPyConnection, path: Path, table: str = "limit_snapshot", folders: int = 1):
         self._con = con
         self._path = path
+        self._table = table  # limit_snapshot for Claude, codex_limit_snapshot for Codex (D-083)
+        # The folders above the file that must not be links, outermost first: ~/.claude, or ~/.pi and ~/.pi/agent.
+        self._folders = tuple(reversed(path.parents[:folders]))
         # "found", "missing", "refused" (a link, or not a plain file) or "unreadable" (there, but cannot be
         # inspected or read). Story 003 shows "statusline-last.json not found" only for "missing" (D-031).
         self.file_state = "missing"
         # After a restart, the last stored readings stand until a good file is read.
-        self._last = {window: _stored(con, window) for window in WINDOWS}
+        self._last = {window: _stored(con, window, table) for window in WINDOWS}
 
     def refresh(self) -> dict[str, LimitReading | None]:
         """The latest good reading per window. A passed reset time is still returned (D-026)."""
@@ -48,10 +52,12 @@ class LimitTracker:
                 continue
             last = self._last[window]
             if last is None or last[1:] != fresh[1:]:
-                store.add_limit_reading(self._con, written, window, fresh.used_percentage, fresh.resets_at)
+                store.add_limit_reading(
+                    self._con, written, window, fresh.used_percentage, fresh.resets_at, self._table
+                )
             elif fresh.updated_at != last.updated_at:
                 # Same values written again: store the newer time, so a restart shows it too (D-030).
-                store.touch_limit_reading(self._con, window, written)
+                store.touch_limit_reading(self._con, window, written, self._table)
             self._last[window] = fresh
         return dict(self._last)
 
@@ -78,11 +84,11 @@ class LimitTracker:
             return None
 
     def _inspect(self) -> bool:
-        """Check the .claude folder, then the status file, with one lstat each. True when the file can be read;
-        otherwise sets file_state. The folder goes first, so a linked folder is refused even when the file is
-        absent. Only confirmed links (or a non-file at the status path) are refused; an inspection error is
-        unreadable."""
-        for path in (self._path.parent, self._path):
+        """Check the folders (~/.claude, or ~/.pi then ~/.pi/agent), then the file, with one lstat each. True when
+        the file can be read; otherwise sets file_state. Folders go first, so a linked folder is refused even when
+        the file is absent, and nothing below it is looked up. Only confirmed links (or a non-file at the file's
+        path) are refused; an inspection error is unreadable."""
+        for path in (*self._folders, self._path):
             try:
                 entry = path.lstat()
             except FileNotFoundError:
@@ -97,8 +103,8 @@ class LimitTracker:
         return True
 
 
-def _stored(con: duckdb.DuckDBPyConnection, window: str) -> LimitReading | None:
-    found = store.latest_limit_reading(con, window)
+def _stored(con: duckdb.DuckDBPyConnection, window: str, table: str) -> LimitReading | None:
+    found = store.latest_limit_reading(con, window, table)
     return LimitReading(*found) if found else None
 
 
@@ -113,7 +119,7 @@ def _reading(limits: object, window: str, written: datetime) -> LimitReading | N
     if type(resets) not in (int, float) or resets <= 0:
         return None
     try:
-        resets_at = datetime.fromtimestamp(resets, UTC)  # Unix seconds, as Claude Code writes it
+        resets_at = datetime.fromtimestamp(resets, UTC)  # Unix seconds, as Claude Code and the companion write it
     except (OverflowError, OSError, ValueError):
         return None
     return LimitReading(written, float(used), resets_at)
