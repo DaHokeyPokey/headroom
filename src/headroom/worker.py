@@ -202,11 +202,17 @@ class RefreshWorker(QObject):
         rewritten = any(
             path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed
         )
+        # Windows paths match their checkpoints in any letter case, but a folder renamed only in case would group its
+        # files and name its fallback project two ways (D-076), so it rebuilds under the new name (PR #18 review 1).
+        spelled = {str(path) for path in self._seen}
+        respelled = any(path in self._seen and str(path) not in spelled for path, _ in files)
         if self._rebuild:
             log.warning("Files were read under other rules or none are recorded, so token rows are rebuilt")
         elif rewritten:
             log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
-        rebuild = self._rebuild or rewritten
+        elif respelled:
+            log.warning("An archived folder or file was renamed in letter case only, so token rows are rebuilt")
+        rebuild = self._rebuild or rewritten or respelled
         # A file with no recorded cwd counts under what its folder's files record (D-076), so the same projects come
         # from one refresh or several: a change that moves rows already stored for such a file rebuilds (AID-037).
         if not rebuild:

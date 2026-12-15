@@ -825,6 +825,32 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(rebuilt_results[-1].by_project, split)
 
+    def test_an_archive_folder_renamed_in_letter_case_gives_the_projects_a_rebuild_gives(self):
+        # PR #18 review 1 (M2): Windows paths match their checkpoints in any letter case, but the folder names that
+        # group files (D-076) did not, so the new disagreement was missed and the file without a cwd stayed in
+        # D:\work\app.
+        self.claude_file("app.jsonl", "D:\\work\\app", "msg_a", folder="D--Work-App")
+        self.claude_file("none.jsonl", None, "msg_n", folder="D--Work-App")
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].by_project, [("d:\\work\\app", "D:\\work\\app", 20, 40, 60, 80, 200)])
+        (self.archive / "D--Work-App").rename(self.archive / "D--work-app")
+        again, results = self.restart()
+        self.claude_file("work-app.jsonl", "D:\\work-app", "msg_b", folder="D--Work-App")
+
+        again.start()
+
+        split = [
+            ("D--work-app", None, 10, 20, 30, 40, 100),
+            ("d:\\work-app", "D:\\work-app", 10, 20, 30, 40, 100),
+            ("d:\\work\\app", "D:\\work\\app", 10, 20, 30, 40, 100),
+        ]
+        self.assertEqual(results[-1].by_project, split)
+        again.stop()
+        rebuilt, rebuilt_results = self.restart()
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            rebuilt.start()
+        self.assertEqual(rebuilt_results[-1].by_project, split)
+
     def test_a_file_that_records_its_cwd_later_moves_all_its_rows_there(self):
         # AID-037: its first rows were counted under the folder name, and an upsert would leave them there.
         self.claude_file("sess-1.jsonl", None, "msg_1", folder=PROJECT)
