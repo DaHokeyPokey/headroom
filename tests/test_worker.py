@@ -781,6 +781,28 @@ class RefreshWorkerTest(unittest.TestCase):
     def test_a_pi_sessions_folder_that_cannot_be_inspected_is_counted(self):
         self.assert_denied_lookup_is_counted(self.pi_source)
 
+    def test_nothing_below_a_refused_pi_folder_is_looked_up(self):
+        # PR #13 review 2: once ~/.pi is refused, as a link or a failed lookup, agent and sessions are never inspected.
+        pi = self.pi_source.parents[1]
+        make_dir_link(self.pi_elsewhere(self.root / "elsewhere" / "agent" / "sessions").parents[1], pi)
+        real, looked_up, denied = Path.lstat, [], []
+
+        def lstat(path):
+            looked_up.append(path)
+            if path in denied:
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat), self.assertLogs("headroom", "WARNING"):
+            self.worker.run_cycle()  # ~/.pi is a link
+            pi.unlink()  # removes the link itself, never its target
+            self.write_pi(pi_header(), pi_message())
+            denied.append(pi)
+            self.worker.run_cycle()  # ~/.pi cannot be inspected
+
+        self.assertEqual([path for path in looked_up if path.is_relative_to(pi)], [pi, pi])
+        self.assertEqual([result.copy_failures for result in self.results], [1, 1])
+
     def test_a_linked_pi_archive_folder_is_refused(self):
         self.write_pi(pi_header(), pi_message())
         outside = self.root / "outside"
