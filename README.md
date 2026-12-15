@@ -40,7 +40,7 @@ This writes `dist\Headroom.exe`, a single file that runs without Python or uv in
 ## Project layout
 
 - `src/headroom/window.py`: main window, the four pages, and how numbers, times, and empty states are shown
-- `src/headroom/style.qss`: all colors, fonts, and rounded corners
+- `src/headroom/style.qss`: colors, fonts, and rounded corners. Qt Charts ignores it, so the Tokens graph's colors are in `window.py`
 - `src/headroom/headroom.ico`: the app icon for the window, the taskbar, and the .exe, made from `assets/headroom-icon.svg`
 - `src/headroom/paths.py`: where session files and app data live, and the link check
 - `src/headroom/archive.py`: copies Claude Code and Pi Agent session files into the local archive, never deleting from it
@@ -62,7 +62,7 @@ To look at the pages without touching your real data, point `USERPROFILE` and `L
 
 ## Tokens page
 
-The Tokens page shows the all-time token totals and a line graph of tokens per day across one weekly limit window: the 7 days ending at Claude's weekly limit reset, so it lines up with the Weekly usage card. Each day is the 24 hours that start at the reset's time of day, and its total counts input, output, cache read, and cache write tokens, like the total card. Group by draws one line per model and effort (the default), per harness (Claude Code or Pi), or per project, with the largest total first. Previous week and Next week step one week at a time, back to the week of the first token and forward to the current window. Before the app has a weekly limit reading, the graph shows the 7 days ending now.
+The Tokens page shows the all-time token totals and a line graph of tokens per day across one weekly limit window: the 7 days ending at Claude's weekly limit reset, so it lines up with the Weekly usage card. Each day is the 24 hours that start at the reset's time of day, and its total counts input, output, cache read, and cache write tokens, like the total card. Group by draws one line per model and effort (the default), per harness (Claude Code or Pi), or per project, with the largest total first. Previous week and Next week step one week at a time, back to the week of the first token and forward to the current window. Before the app has a weekly limit reading, the graph shows the 7 days ending now. When the last weekly reset has passed with no new reading, the graph moves it forward by whole weeks. When an archive refresh fails, the graph keeps its last good week. In both cases its week can differ from the Weekly usage card.
 
 ## Keyboard
 
