@@ -933,6 +933,51 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(again._con.execute("SELECT * FROM project").fetchall(), [(KEY, "D:\\made\\up")])
         self.assertEqual({path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}, archived)
 
+    @staticmethod
+    def limit_history(con) -> list[list[tuple]]:
+        """Both limit tables' readings in storage order, without last_seen_at, which moves on with every sighting."""
+        return [
+            con.execute(
+                f'SELECT captured_at::VARCHAR, "window", used_percentage, resets_at::VARCHAR FROM {table} ORDER BY id'
+            ).fetchall()
+            for table in ("limit_snapshot", "codex_limit_snapshot")
+        ]
+
+    def test_limit_history_survives_the_upgrade_rebuild_and_its_retry(self):
+        # PR #18 review 2 (R2-L2): the READ_RULES 5 rebuild clears only what the archive gives back, never limit
+        # history, whether it fails partway and rolls back or commits. Each source's first reading is older than its
+        # file now, so a cleared history could not come back from the files.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        stamp(self.session, 1)
+        stamp(self.pi_session, 2)  # read after Claude Code's file, so its failure comes partway through the rebuild
+        self.write_status()
+        self.write_codex()
+        self.worker.run_cycle()
+        later = WRITTEN + timedelta(minutes=1)
+        self.status_path.write_text(json.dumps(status(five=18)), encoding="utf-8")
+        os.utime(self.status_path, (later.timestamp(), later.timestamp()))
+        five_hour = {"used_percentage": 43, "resets_at": 1797300600}
+        self.write_codex({"rate_limits": {**CODEX["rate_limits"], "five_hour": five_hour}}, written=later)
+        self.worker.run_cycle()
+        self.worker.stop()
+        old = duckdb.connect(str(self.archive.parent / "usage.duckdb"))
+        old.execute("UPDATE archived_file SET rules = 4")  # the rules before D-075
+        history = self.limit_history(old)
+        old.close()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "read_pi_rows", side_effect=OSError("made-up read failure")):
+            again.run_cycle()
+        after_failure = self.limit_history(again._con)
+        again.run_cycle()
+
+        self.assertEqual([len(readings) for readings in history], [3, 3])  # each source changed once
+        self.assertEqual([result.archive_error for result in results], ["OSError", None])
+        self.assertEqual(results[-1].totals, (11, 22, 33, 44, 110))
+        self.assertEqual(after_failure, history)
+        self.assertEqual(self.limit_history(again._con), history)
+
     def test_one_folder_in_any_letter_case_is_one_project_named_by_its_latest_path(self):
         # D-077: Claude Code named this folder from d:\Made\UP and Pi recorded D:\made\up, one folder on Windows. The
         # label is the path recorded last: archived files are read oldest change first (AID-036).
