@@ -327,6 +327,33 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.problems, 0)
 
 
+class ProjectNameTest(unittest.TestCase):
+    """PR #13 review 1 (R3), AID-019: d:\\work\\app and D:\\work\\app are one folder on Windows, so one project."""
+
+    def test_a_drive_letter_is_upper_case_in_project_names(self):
+        for cwd in ("d:\\work\\App", "D:\\work\\App"):
+            self.assertEqual(sessions.project_folder_name(cwd), "D--work-App")
+        self.assertEqual(sessions.project_name("d--work-App"), "D--work-App")
+
+    def test_names_without_a_drive_letter_are_unchanged(self):
+        for name in ("D--work-app", "-home-me-app", "--server-share-app", "dd--app", "d-app"):
+            with self.subTest(name=name):
+                self.assertEqual(sessions.project_name(name), name)
+
+    def test_a_lower_case_drive_letter_folder_gives_the_upper_case_project(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "d--made-up" / "sess-1.jsonl"
+        path.parent.mkdir()
+        line = assistant()
+        line["cwd"] = "d:\\made\\up"
+        path.write_text(json.dumps(line) + "\n", encoding="utf-8")
+
+        result = sessions.read_token_rows(Path(tmp.name), path)
+
+        self.assertEqual(([row.project for row in result.rows], result.cwd), (["D--made-up"], "d:\\made\\up"))
+
+
 class ReadPiRowsTest(unittest.TestCase):
     """Pi Agent session files, archived under pi/ (D-067, AID-014)."""
 

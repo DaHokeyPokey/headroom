@@ -49,7 +49,7 @@ class SessionFile(NamedTuple):
 
 def read_token_rows(archive_root: Path, path: Path) -> SessionFile:
     """Read one archived session file. Subagent files count under their session's project (D-025)."""
-    project = path.relative_to(archive_root).parts[0]
+    project = project_name(path.relative_to(archive_root).parts[0])
     rows: dict[tuple[str, str], TokenRow] = {}
     problems = 0
     cwd = None
@@ -219,5 +219,12 @@ def _storable(value: object) -> bool:
 
 
 def project_folder_name(cwd: str) -> str:
-    """The folder name Claude Code gives a project: its path with every non-alphanumeric character turned into "-"."""
-    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    """The folder name Claude Code gives a project: its path with every non-alphanumeric character turned into "-".
+    As a project name, its drive letter is in upper case (AID-019)."""
+    return project_name(re.sub(r"[^A-Za-z0-9]", "-", cwd))
+
+
+def project_name(folder: str) -> str:
+    """A project folder name with its drive letter in upper case, so d:\\x and D:\\x, one folder on Windows, are one
+    project (AID-019). The archive keeps Claude Code's own folder names."""
+    return folder[0].upper() + folder[1:] if re.match(r"[a-z]--", folder) else folder

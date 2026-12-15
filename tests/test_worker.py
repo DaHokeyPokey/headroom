@@ -580,6 +580,27 @@ class RefreshWorkerTest(unittest.TestCase):
         for table in ("token_usage", "project", "archived_file"):  # no row or column holds message text
             self.assertNotIn(SECRET, repr(self.stored(f"SELECT COLUMNS(*)::VARCHAR FROM {table}")))  # no pytz needed
 
+    def test_a_drive_letter_in_either_case_is_one_project(self):
+        # PR #13 review 1 (R3), AID-019: Claude Code named this folder from d:\made\up, and Pi recorded D:\made\up.
+        self.session.parent.rmdir()
+        lower = self.source / "d--made-up" / "sess-1.jsonl"
+        lower.parent.mkdir()
+        line = assistant("msg_1", "req_1")
+        line["cwd"] = "d:\\made\\up"
+        lower.write_text(json.dumps(line) + "\n", encoding="utf-8")
+        self.write_pi(pi_header(), pi_message())
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            again.start()
+
+        for result in (self.results[-1], results[-1]):
+            [(project, cwd, *sums)] = result.by_project
+            self.assertEqual((project, sums), (PROJECT, [11, 22, 33, 44, 110]))
+            self.assertIn(cwd, ("d:\\made\\up", "D:\\made\\up"))
+        self.assertIn("d--made-up", [folder.name for folder in self.archive.iterdir()])  # the archive is not renamed
+
     def test_reading_the_same_files_again_never_counts_a_row_twice(self):
         self.write_session(assistant("msg_1", "req_1"))
         self.write_pi(pi_header(), pi_message())

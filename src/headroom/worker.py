@@ -14,7 +14,7 @@ from headroom import store
 from headroom.archive import archive_sessions
 from headroom.limits import LimitReading, LimitTracker
 from headroom.paths import is_link, is_link_entry
-from headroom.sessions import READ_RULES, project_folder_name, read_pi_rows, read_token_rows
+from headroom.sessions import READ_RULES, project_folder_name, project_name, read_pi_rows, read_token_rows
 
 log = logging.getLogger(__name__)
 
@@ -203,7 +203,7 @@ class RefreshWorker(QObject):
                 parsed = read_pi_rows(path) if pi else read_token_rows(self._archive, path)
                 store.add_token_rows(self._con, parsed.rows)
                 # A Pi file's project is named after the folder its header gives, which is its cwd.
-                project = project_folder_name(parsed.cwd or "") if pi else rel.parts[0]
+                project = project_folder_name(parsed.cwd or "") if pi else project_name(rel.parts[0])
                 store.save_project_cwd(self._con, project, parsed.cwd)
                 # A row from a last line with no newline vanishes if text is appended without one, so such a file
                 # gets no digest and its next change rebuilds (D-050). Cut-off last lines give no row and are fine.
