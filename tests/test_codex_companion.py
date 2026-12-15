@@ -24,7 +24,8 @@ COMPANION = Path(__file__).resolve().parent.parent / "pi" / "codex-limit-file.js
 
 # Loads the companion, hands it each event as Pi would, and prints what each event wrote (null when it left the
 # file as it was) and the files left in ~/.pi/agent. The file is never deleted between events: a write shows as a
-# new file id, time, or size. These strings are harness steps, not events:
+# new file id, time, or size. Events go to registration A, or to B when sent as ["B", event]. These strings are
+# harness steps, not events:
 #   "make agent folder": replace the file at ~/.pi/agent with a folder
 #   "freeze temporary names": fix the clock and random numbers, so the companion's next name repeats its last
 #   "plant a file at the last temporary name": put a made-up file where the companion last wrote its temporary file
@@ -51,9 +52,10 @@ fs.renameSync = (from, to) => {
   }
   return realRename(from, to);
 };
-const handlers = [];
+// Two registrations share the home, as two Pi sessions do. An event goes to A, or to B when sent as ["B", event].
+const sessions = { A: [], B: [] };
 const { default: register } = await import(pathToFileURL(companion).href);
-register({ on: (name, handler) => handlers.push([name, handler]) });
+for (const handlers of Object.values(sessions)) register({ on: (name, handler) => handlers.push([name, handler]) });
 const agent = path.join(home, ".pi", "agent");
 const file = path.join(agent, "codex-limit-last.json");
 function stamp() {
@@ -77,8 +79,9 @@ for (const event of JSON.parse(events)) {
   } else if (event === "fail the next rename") {
     failNextRename = true;
   } else {
+    const [session, sent] = Array.isArray(event) ? event : ["A", event];
     const before = stamp();
-    for (const [name, handler] of handlers) if (name === "provider_stream_event") await handler(event, {});
+    for (const [name, handler] of sessions[session]) if (name === "provider_stream_event") await handler(sent, {});
     const after = stamp();
     written.push(after !== null && after !== before ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
   }
@@ -187,6 +190,8 @@ class CodexCompanionTest(unittest.TestCase):
     def test_without_a_numeric_reset_time_the_reset_is_now_plus_the_seconds_left(self):
         for reset_at in ("soon", None):
             with self.subTest(reset_at=reset_at):
+                # Each case starts without the file: the same reset time, already saved, would rightly not be written.
+                (self.agent / "codex-limit-last.json").unlink(missing_ok=True)
                 before = time.time()
                 written = self.run_companion(codex_event({**FIVE, "reset_at": reset_at}, None))["written"]
                 after = time.time()
@@ -203,6 +208,19 @@ class CodexCompanionTest(unittest.TestCase):
 
         changed_file = {"rate_limits": {"five_hour": {**FIVE_FILE, "used_percentage": 43}, "seven_day": WEEK_FILE}}
         self.assertEqual(written, [BOTH, None, changed_file, None, BOTH])
+
+    def test_the_same_values_in_either_window_order_are_written_once(self):
+        # PR #17 review F3: the windows are written in a fixed order, so the text does not change with the reply's.
+        written = self.run_companion(codex_event(FIVE, WEEK), codex_event(WEEK, FIVE))["written"]
+
+        self.assertEqual(written, [BOTH, None])
+
+    def test_a_session_rewrites_a_file_another_session_changed_even_when_its_own_reading_did_not_change(self):
+        # PR #17 review F3: session B leaves only the weekly window, then A's unchanged reading must still be saved.
+        result = self.run_companion(codex_event(FIVE, WEEK), ["B", codex_event(WEEK, None)], codex_event(FIVE, WEEK))
+
+        self.assertEqual(result["written"], [BOTH, {"rate_limits": {"seven_day": WEEK_FILE}}, BOTH])
+        self.assertEqual(json.loads((self.agent / "codex-limit-last.json").read_text(encoding="utf-8")), BOTH)
 
     def test_a_folder_that_cannot_be_written_does_not_throw_and_the_next_reply_tries_again(self):
         self.agent.rmdir()
