@@ -32,6 +32,14 @@ SECRET = "SECRET-CONTENT"  # conversation text; it must never reach a log or a s
 WEEK = timedelta(days=7)
 
 
+class StoppedClock(datetime):
+    """The worker's clock, stopped at the made-up status file's time, so its weekly reset is still ahead."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return WRITTEN
+
+
 class Catcher(QObject):
     """Lives on the main thread, so a signal from the worker thread is delivered here through the event loop."""
 
@@ -90,21 +98,20 @@ class RefreshWorkerTest(unittest.TestCase):
     def test_one_refresh_archives_reads_stores_and_reads_limits(self):
         self.write_session(assistant("msg_1", "req_1"), assistant("msg_2", "req_2"))
         self.write_status()
-        before = datetime.now(UTC)
 
-        self.worker.start()
+        with mock.patch.object(worker_module, "datetime", StoppedClock):  # so the reset is ahead (PR #15 review 1)
+            self.worker.start()
 
         self.assertEqual(self.failures, [])
         [result] = self.results
         self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())
+        self.assertEqual(result.refreshed_at, WRITTEN)
         self.assertEqual(result.totals, (20, 40, 60, 80, 200))
         self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
-        # AID-022: slices count from the weekly reset, moved on by whole weeks to the first one after now.
-        anchor, rows = result.by_slice
-        self.assertEqual((anchor - GOOD["seven_day"].resets_at) % WEEK, timedelta(0))
-        self.assertTrue(anchor - WEEK <= before < anchor)
-        day = (datetime(2026, 11, 11, 10, tzinfo=UTC) - anchor) // timedelta(days=1)  # the made-up lines' time
-        self.assertEqual(rows, [(day, "claude-test", "unknown", "claude-code", PROJECT, "D:\\made\\up", 200)])
+        # AID-022: slices count from the weekly reset, Nov 16 20:00 UTC. The lines' Nov 11 10:00 is 5 days 10 hours
+        # before it, so in slice -6. WeekEndTest covers a reset that has passed.
+        rows = [(-6, "claude-test", "unknown", "claude-code", PROJECT, "D:\\made\\up", 200)]
+        self.assertEqual(result.by_slice, (GOOD["seven_day"].resets_at, rows))
         self.assertEqual(result.limits, GOOD)
         self.assertEqual(result.limit_file_state, "found")
         self.assertEqual(result.format_problems, 0)
