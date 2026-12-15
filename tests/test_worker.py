@@ -825,6 +825,22 @@ class RefreshWorkerTest(unittest.TestCase):
         for result in (self.results[-1], results[-1]):
             self.assertEqual(result.by_project, [(KEY, "D:\\Made\\Up", 30, 60, 90, 120, 300)])
 
+    def test_files_changed_at_the_same_time_are_read_in_path_order_as_a_rebuild_does(self):
+        # AID-036, PR #18 review 1 (T2): the scan finds z.jsonl before the subagent file below it, but the path order
+        # puts z.jsonl last, so its path is the label, in a refresh and after a rebuild.
+        stamp(self.claude_file("c.jsonl", "D:\\MADE\\UP", "msg_0", folder=PROJECT), 0)
+        self.worker.run_cycle()  # a new database is built from the archive; the next refresh reads only new files
+        stamp(self.claude_file("z.jsonl", "D:\\made\\up", "msg_1", folder=PROJECT), 1)
+        stamp(self.claude_file("a.jsonl", "D:\\Made\\Up", "msg_2", folder=f"{PROJECT}/sess-1/subagents"), 1)
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            again.start()
+
+        for result in (self.results[-1], results[-1]):
+            self.assertEqual(result.by_project, [(KEY, "D:\\made\\up", 30, 60, 90, 120, 300)])
+
     def test_a_claude_code_file_without_a_cwd_counts_under_the_one_its_folder_records(self):
         # D-076: every file in D--made-up that records a cwd records D:\made\up, so the one without counts there.
         self.write_session(assistant("msg_1", "req_1"))
