@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from headroom import window as window_module
 from headroom.limits import LimitReading
 from headroom.window import (
+    NO_CODEX_LIMITS,
     NO_LIMITS,
     NO_MATCH,
     NO_TOKENS,
@@ -56,11 +57,26 @@ COPY_FAILED = (
 )
 NOT_FOUND = "statusline-last.json not found"
 CANT_READ = "statusline-last.json can't be read"
+CODEX_NOT_FOUND = "codex-limit-last.json not found"
+CODEX_CANT_READ = "codex-limit-last.json can't be read"
 
 
 def local(*args) -> datetime:
     """A local wall-clock time, so the expected text does not depend on the machine's time zone."""
     return datetime(*args).astimezone()
+
+
+def clock(at: datetime) -> type[datetime]:
+    """A datetime to patch into the window module, whose now() is at until its current is set."""
+
+    class Clock(datetime):
+        current = at
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    return Clock
 
 
 def slice_row(day, model="claude-opus-5-5", effort="xhigh", harness="claude-code", project="D--made-up",
@@ -179,46 +195,44 @@ class FormatTest(unittest.TestCase):
 
 
 class LimitViewTest(unittest.TestCase):
-    """limit_view returns (value, bar percent, note, status-file line, stamp) for one limit card."""
+    """limit_view returns (value, bar percent, note, limit-file line, stamp) for one agent's limit card."""
 
     def test_no_reading_yet(self):
         now = local(2026, 11, 13, 12, 0)
-        self.assertEqual(limit_view("five_hour", None, "found", now), ("\u2014", 0, NO_LIMITS, "", ""))
-        self.assertEqual(limit_view("five_hour", None, "missing", now)[2:4], (NO_LIMITS, NOT_FOUND))
+        self.assertEqual(limit_view("Claude", None, "found", now), ("—", 0, NO_LIMITS, "", ""))
+        self.assertEqual(limit_view("Claude", None, "missing", now)[2:4], (NO_LIMITS, NOT_FOUND))
+        self.assertEqual(limit_view("Codex", None, "found", now), ("—", 0, NO_CODEX_LIMITS, "", ""))
+        self.assertEqual(limit_view("Codex", None, "missing", now)[2:4], (NO_CODEX_LIMITS, CODEX_NOT_FOUND))
+        self.assertEqual(NO_CODEX_LIMITS, "No limit data yet — use a Codex model in Pi")
 
-    def test_five_hour_counts_down(self):
-        resets = local(2026, 11, 13, 16, 55)
-        view = limit_view("five_hour", reading(resets), "found", resets - timedelta(hours=2, minutes=14, seconds=30))
-        self.assertEqual(view, ("62%", 62, "Resets in 2h 14m", "", "Last Updated: 11:58 (2026-11-13)"))
-
-    def test_weekly_shows_day_and_time(self):
-        resets = local(2026, 11, 16, 9, 0)  # a Monday
-        view = limit_view("seven_day", reading(resets), "found", resets - timedelta(days=2))
-        self.assertEqual(view[2], "Resets Mon 09:00")
-
-    def test_limits_page_shows_time_date_and_wait(self):
+    def test_reset_text_shows_time_date_and_wait(self):
         resets = local(2026, 11, 16, 16, 55)
-        week = limit_view("seven_day", reading(resets), "found", resets - timedelta(days=3, hours=4, minutes=5), True)
+        five = limit_view("Claude", reading(resets), "found", resets - timedelta(hours=2, minutes=14, seconds=30))
+        updated = "Last Updated: 11:58 (2026-11-13)"
+        self.assertEqual(five, ("62%", 62, "Resets 16:55 (2026-11-16), in 2h 14m", "", updated))
+        week = limit_view("Codex", reading(resets), "found", resets - timedelta(days=3, hours=4, minutes=5))
         self.assertEqual(week[2], "Resets 16:55 (2026-11-16), in 3d 4h")
-        five = limit_view("five_hour", reading(resets), "found", resets - timedelta(hours=2, minutes=14), True)
-        self.assertEqual(five[2], "Resets 16:55 (2026-11-16), in 2h 14m")
 
     def test_passed_reset_keeps_the_last_reading(self):
         resets = local(2026, 11, 13, 16, 55)
-        for now in (resets, resets + timedelta(hours=3)):
-            with self.subTest(now=now):
-                view = limit_view("five_hour", reading(resets), "found", now)
-                self.assertEqual(view[:3], ("62%", 62, "Reset at 16:55, no reading since"))
-                self.assertEqual(view[4], "Last Updated: 11:58 (2026-11-13)")
+        for agent in ("Claude", "Codex"):
+            for now in (resets, resets + timedelta(hours=3)):
+                with self.subTest(agent=agent, now=now):
+                    view = limit_view(agent, reading(resets), "found", now)
+                    self.assertEqual(view[:3], ("62%", 62, "Reset at 16:55, no reading since"))
+                    self.assertEqual(view[4], "Last Updated: 11:58 (2026-11-13)")
 
-    def test_status_file_line(self):
+    def test_limit_file_line(self):
+        # D-031: "not found" only for a missing file, each agent naming its own file.
         resets = local(2026, 11, 13, 16, 55)
-        lines = {"found": "", "missing": NOT_FOUND, "refused": CANT_READ, "unreadable": CANT_READ}
-        for state, line in lines.items():
-            with self.subTest(state=state):
-                view = limit_view("five_hour", reading(resets), state, resets - timedelta(hours=1))
-                self.assertEqual(view[0], "62%")  # the last value stays
-                self.assertEqual(view[3], line)
+        lines = {"Claude": (NOT_FOUND, CANT_READ), "Codex": (CODEX_NOT_FOUND, CODEX_CANT_READ)}
+        for agent, (not_found, cant_read) in lines.items():
+            states = {"found": "", "missing": not_found, "refused": cant_read, "unreadable": cant_read}
+            for state, line in states.items():
+                with self.subTest(agent=agent, state=state):
+                    view = limit_view(agent, reading(resets), state, resets - timedelta(hours=1))
+                    self.assertEqual(view[0], "62%")  # the last value stays
+                    self.assertEqual(view[3], line)
 
 
 class WeekTest(unittest.TestCase):
@@ -279,20 +293,109 @@ class MainWindowTest(unittest.TestCase):
     def texts(self) -> set[str]:
         return {label.text() for label in self.window.findChildren(QLabel) if label.text()}
 
+    def card_texts(self, name: str) -> list[str]:
+        """The shown texts of the card with this accessible name, top to bottom."""
+        card = next(frame for frame in self.window.findChildren(QFrame, "card") if frame.accessibleName() == name)
+        return [label.text() for label in card.findChildren(QLabel) if label.text()]
+
     def test_starts_with_no_data(self):
         texts = self.texts()
         self.assertIn(NO_TOKENS, texts)
         self.assertIn(NO_LIMITS, texts)
+        self.assertIn(NO_CODEX_LIMITS, texts)
         self.assertNotIn("22.4M", texts)  # no sample numbers left
+
+    def test_the_tabs_are_home_tokens_and_projects(self):
+        # D-066: Home shows both agents' limits, so there is no Limits tab.
+        tabs = self.window.findChild(QTabWidget)
+        self.assertEqual([tabs.tabText(index) for index in range(tabs.count())], ["Home", "Tokens", "Projects"])
+
+    def test_the_default_height_holds_home_in_the_app_style(self):
+        # Offscreen fonts are not Segoe UI and run wide, so only the height is compared.
+        APP.setStyleSheet(Path(window_module.__file__).with_name("style.qss").read_text(encoding="utf-8"))
+        self.addCleanup(APP.setStyleSheet, "")
+        window = build_main_window()
+        self.addCleanup(window.deleteLater)
+
+        self.assertGreaterEqual(window.height(), window.minimumSizeHint().height())
+
+    def test_home_has_a_claude_and_a_codex_row_of_limit_cards_then_the_token_cards(self):
+        home = self.window.findChild(QTabWidget).widget(0)
+        grid = home.layout()
+
+        def row_and_column(widget) -> tuple[int, int]:
+            return grid.getItemPosition(grid.indexOf(widget))[:2]
+
+        headings = {label.text(): row_and_column(label) for label in home.findChildren(QLabel)
+                    if label.text() in ("Claude", "Codex")}
+        cards = {card.accessibleName(): row_and_column(card) for card in home.findChildren(QFrame, "card")}
+        self.assertEqual(headings, {"Claude": (0, 0), "Codex": (2, 0)})
+        self.assertEqual(
+            cards,
+            {
+                "Claude 5-hour usage": (1, 0),
+                "Claude weekly usage": (1, 1),
+                "Codex 5-hour usage": (3, 0),
+                "Codex weekly usage": (3, 1),
+                "Token totals": (4, 0),
+                "Top projects": (4, 1),
+            },
+        )
+
+    def test_each_limit_card_shows_its_own_agents_reading(self):
+        claude_resets, codex_resets = local(2026, 11, 13, 16, 55), local(2026, 11, 16, 9, 0)
+        refresh = REFRESH._replace(
+            limits={"five_hour": reading(claude_resets), "seven_day": None},
+            limit_file_state="found",
+            codex_limits={"five_hour": None, "seven_day": reading(codex_resets, 17)},
+            codex_file_state="unreadable",
+        )
+        with mock.patch.object(window_module, "datetime", clock(local(2026, 11, 13, 14, 41))):
+            self.window.show_refresh(refresh)
+
+        updated = "Last Updated: 11:58 (2026-11-13)"
+        cards = {
+            "Claude 5-hour usage": ["5-hour usage", "62%", "Resets 16:55 (2026-11-13), in 2h 14m", updated],
+            "Claude weekly usage": ["Weekly usage", "—", NO_LIMITS],
+            "Codex 5-hour usage": ["5-hour usage", "—", NO_CODEX_LIMITS, CODEX_CANT_READ],
+            "Codex weekly usage": [
+                "Weekly usage", "17%", "Resets 09:00 (2026-11-16), in 2d 18h", CODEX_CANT_READ, updated
+            ],
+        }
+        for name, texts in cards.items():
+            with self.subTest(card=name):
+                self.assertEqual(self.card_texts(name), texts)
+        bars = {bar.accessibleName(): bar.value() for bar in self.window.findChildren(QProgressBar)}
+        self.assertEqual(
+            bars,
+            {
+                "Claude 5-hour usage, percent used": 62,
+                "Claude weekly usage, percent used": 0,
+                "Codex 5-hour usage, percent used": 0,
+                "Codex weekly usage, percent used": 17,
+            },
+        )
+
+        self.window.show_refresh(REFRESH)  # both limit files missing
+
+        self.assertEqual(self.card_texts("Claude weekly usage")[-1], NOT_FOUND)
+        self.assertEqual(self.card_texts("Codex weekly usage")[-1], CODEX_NOT_FOUND)
 
     def test_the_window_and_its_limit_bars_are_named_for_headroom_and_its_style(self):
         self.assertEqual(self.window.windowTitle(), "Headroom")
-        # The Home and Limits pages each show both limits; style.qss colors each bar by its limit's name.
+        # Home shows both limits for each agent; style.qss colors each bar by its limit's name.
         bars = sorted((bar.accessibleName(), bar.objectName()) for bar in self.window.findChildren(QProgressBar))
-        five_hour, weekly = ("5-hour usage, percent used", "fiveHourBar"), ("Weekly usage, percent used", "weeklyBar")
-        self.assertEqual(bars, [five_hour, five_hour, weekly, weekly])
+        self.assertEqual(
+            bars,
+            [
+                ("Claude 5-hour usage, percent used", "fiveHourBar"),
+                ("Claude weekly usage, percent used", "weeklyBar"),
+                ("Codex 5-hour usage, percent used", "fiveHourBar"),
+                ("Codex weekly usage, percent used", "weeklyBar"),
+            ],
+        )
         style = Path(window_module.__file__).with_name("style.qss").read_text(encoding="utf-8")
-        for _, name in (five_hour, weekly):
+        for name in ("fiveHourBar", "weeklyBar"):
             self.assertIn(f"QProgressBar#{name}::chunk", style)
 
     def tree(self) -> QTreeWidget:
@@ -449,7 +552,7 @@ class MainWindowTest(unittest.TestCase):
 
     def test_the_legend_shows_a_name_from_a_session_file_as_written(self):
         # PR #15 review 1: the legend reads its text as rich text, so markup in a model name was drawn, not shown.
-        self.window.findChild(QTabWidget).setCurrentIndex(2)  # the Tokens tab, so the legend has room
+        self.window.findChild(QTabWidget).setCurrentIndex(1)  # the Tokens tab, so the legend has room
         self.window.show()
         self.addCleanup(self.window.close)
         self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, [slice_row(-1, model="made-up <b>model</b>")])))
@@ -590,7 +693,7 @@ class MainWindowTest(unittest.TestCase):
             return APP.focusWidget()
 
         self.assertIs(press(Qt.Key.Key_Tab), tabs.tabBar())
-        for _ in range(3):  # Home, Limits, Tokens, Projects
+        for _ in range(2):  # Home, Tokens, Projects
             press(Qt.Key.Key_Right)
         self.assertEqual(tabs.tabText(tabs.currentIndex()), "Projects")
         self.assertIs(press(Qt.Key.Key_Tab), model)
@@ -846,25 +949,23 @@ class MainWindowTest(unittest.TestCase):
         # PR #3 review: after a failure the countdown froze until the next good refresh.
         resets = local(2026, 11, 13, 16, 55)
         limits = {"five_hour": reading(resets), "seven_day": None}
+        names = ("Claude 5-hour usage", "Codex 5-hour usage")
+        now = clock(resets - timedelta(minutes=5))
 
-        class Clock(datetime):
-            current = resets - timedelta(minutes=5)
-
-            @classmethod
-            def now(cls, tz=None):
-                return cls.current
-
-        with mock.patch.object(window_module, "datetime", Clock):
-            self.window.show_refresh(REFRESH._replace(limits=limits))
-            self.assertIn("Resets in 0h 5m", self.texts())
-            Clock.current = resets + timedelta(minutes=1)
+        with mock.patch.object(window_module, "datetime", now):
+            self.window.show_refresh(REFRESH._replace(limits=limits, codex_limits=limits))
+            for name in names:
+                self.assertIn("Resets 16:55 (2026-11-13), in 0h 5m", self.card_texts(name))
+            now.current = resets + timedelta(minutes=1)
             self.window.show_failure("OSError")
 
-        texts = self.texts()
-        self.assertIn("Reset at 16:55, no reading since", texts)
-        self.assertIn("62%", texts)  # the reading and its stamp stay
-        self.assertIn("Last Updated: 11:58 (2026-11-13)", texts)
-        self.assertIn(banner_text(2, True), texts)
+        for name in names:
+            with self.subTest(card=name):
+                texts = self.card_texts(name)
+                self.assertIn("Reset at 16:55, no reading since", texts)
+                self.assertIn("62%", texts)  # the reading and its stamp stay
+                self.assertIn("Last Updated: 11:58 (2026-11-13)", texts)
+        self.assertIn(banner_text(2, True), self.texts())
 
     def test_an_archive_failure_shows_new_limits_under_the_failure_banner(self):
         # PR #3 review 4: limits have their own file, so an archive failure still brings their new readings.
