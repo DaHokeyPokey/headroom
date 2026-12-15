@@ -299,6 +299,41 @@ class RefreshWorkerTest(unittest.TestCase):
         self.worker.run_cycle()
         self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_9 and msg_2, not msg_1
 
+    def test_a_refresh_that_fails_after_a_label_was_replaced_keeps_the_earlier_labels_and_checkpoints(self):
+        # PR #18 review 1 (T3): files are read oldest change first, so b replaces the label before c fails. The label,
+        # rows, checkpoints, and what the worker keeps in memory all roll back, and the next refresh reads both.
+        stamp(self.claude_file("a.jsonl", "D:\\made\\up", "msg_1", folder=PROJECT), 1)
+        self.worker.run_cycle()
+        con = self.worker._con
+
+        def state():
+            return (
+                con.execute("SELECT * FROM project").fetchall(), worker_module.store.read_files(con),
+                worker_module.store.token_totals(con), dict(self.worker._seen), dict(self.worker._cwds),
+            )
+
+        before = state()
+        stamp(self.claude_file("b.jsonl", "D:\\Made\\Up", "msg_2", folder=PROJECT), 2)
+        stamp(self.claude_file("c.jsonl", "D:\\MADE\\UP", "msg_3", folder=PROJECT), 3)
+        real = worker_module.read_token_rows
+        labels_at_failure = []
+
+        def newest_file_fails(archive, path):
+            if path.name == "c.jsonl":
+                labels_at_failure.extend(con.execute("SELECT cwd FROM project").fetchall())
+                raise OSError("made-up read failure")
+            return real(archive, path)
+
+        with mock.patch.object(worker_module, "read_token_rows", side_effect=newest_file_fails):
+            self.worker.run_cycle()
+
+        self.assertEqual(labels_at_failure, [("D:\\Made\\Up",)])  # it failed after b's path replaced a's
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(state(), before)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].archive_error, None)
+        self.assertEqual(self.results[-1].by_project, [(KEY, "D:\\MADE\\UP", 30, 60, 90, 120, 300)])
+
     def test_rows_and_their_checkpoint_are_stored_together(self):
         # PR #3 review 2: rows stored without their checkpoint stayed after the appended text changed.
         self.write_session(assistant("msg_1", "req_1"))
