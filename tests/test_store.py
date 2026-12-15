@@ -162,6 +162,17 @@ class StoreTest(unittest.TestCase):
             ],
         )
 
+    def test_a_day_past_9999_in_local_time_is_left_out_of_the_day_rows(self):
+        # PR #16 review 1: sessions._utc takes times up to 9999-12-31 UTC, which in Tokyo is a day in year 10000.
+        # Python's date stops at 9999, so DuckDB returned that day as the text '10000-01-01' among the dates.
+        self.con.execute("SET TimeZone = 'Asia/Tokyo'")
+        store.add_token_rows(self.con, [row(), row(msg="msg_2", ts="9999-12-31T23:30:00+00:00")])
+
+        self.assertEqual(
+            store.tokens_by_day(self.con),
+            [(date(2026, 11, 11), "claude-test", "xhigh", "claude-code", "D--made-up", None, 1, 2, 3, 4, 10)],
+        )
+
     def test_project_totals_add_up_and_show_only_matching_cwd(self):
         store.add_token_rows(
             self.con,
