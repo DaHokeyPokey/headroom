@@ -37,6 +37,7 @@ from headroom.window import (
     build_main_window,
     compact,
     day_label,
+    filter_label,
     limit_view,
     oldest_week,
     project_label,
@@ -159,6 +160,20 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(project_label("D--made-up", "D:\\made\\up", short=True), "up")
         self.assertEqual(project_label("D--made-up", None), "D--made-up")
         self.assertEqual(project_label("D--made-up", None, short=True), "D--made-up")
+
+    def test_filter_labels_never_read_alike_or_as_the_wildcard(self):
+        # PR #16 review 2: quoted CSV style when a value could read as All or as such a quoted value.
+        cases = {
+            "All": '"All"',
+            '"All"': '"""All"""',
+            '"x': '"""x"',
+            'x"': 'x"',
+            "all": "all",
+            "claude-opus-5-5": "claude-opus-5-5",
+        }
+        for value, label in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(filter_label(value), label)
 
 
 class LimitViewTest(unittest.TestCase):
@@ -726,24 +741,34 @@ class MainWindowTest(unittest.TestCase):
         self.assertEqual([box.count() for box in self.filters()], [1, 1, 1])  # All only
 
     def test_a_model_named_all_reads_apart_from_the_wildcard(self):
-        # PR #16 review 1: a session's model can be any text, "All" too, so two entries read "All" for 3 and 10 tokens.
-        rows = [day_row(15, model="All", counts=(3, 0, 0, 0)), day_row(15, counts=(7, 0, 0, 0))]
+        # PR #16 reviews 1 and 2: a session's model can be any text, so a model named All, or "All" with the quote
+        # marks, must read apart from the wildcard and from each other.
+        rows = [
+            day_row(15, model="All", counts=(3, 0, 0, 0)),
+            day_row(15, model='"All"', counts=(7, 0, 0, 0)),
+            day_row(15, counts=(20, 0, 0, 0)),
+        ]
         self.window.show_refresh(REFRESH._replace(by_day=rows))
         model = self.filters()[0]
-        self.assertEqual([model.itemText(index) for index in range(model.count())], ["All", '"All"', "claude-opus-5-5"])
+        self.assertEqual(
+            [model.itemText(index) for index in range(model.count())],
+            ["All", '"""All"""', '"All"', "claude-opus-5-5"],
+        )
 
-        model.setCurrentIndex(model.findData("All"))  # the model named All
-        self.assertEqual(model.currentText(), '"All"')
-        self.assertEqual(self.shown(), [("D:\\made\\up", "3", [("2026-12-15", "3")])])
-        model.setCurrentIndex(0)  # the wildcard
-        self.assertEqual(self.shown(), [("D:\\made\\up", "10", [("2026-12-15", "10")])])
+        for value, caption, total in (("All", '"All"', "3"), ('"All"', '"""All"""', "7"), (None, "All", "30")):
+            with self.subTest(value=value):
+                model.setCurrentIndex(0 if value is None else model.findData(value))
+                self.assertEqual(model.currentText(), caption)
+                self.assertEqual(self.shown(), [("D:\\made\\up", total, [("2026-12-15", total)])])
 
-        model.setCurrentIndex(model.findData("All"))
-        self.window.show_refresh(REFRESH._replace(by_day=rows))  # still there: kept
-        self.assertEqual((model.currentText(), model.currentData()), ('"All"', "All"))
-        self.window.show_refresh(REFRESH._replace(by_day=rows[1:]))  # gone: back to the wildcard
+        for value, caption in (("All", '"All"'), ('"All"', '"""All"""')):
+            with self.subTest(kept=value):
+                model.setCurrentIndex(model.findData(value))
+                self.window.show_refresh(REFRESH._replace(by_day=rows))  # still there: kept
+                self.assertEqual((model.currentText(), model.currentData()), (caption, value))
+        self.window.show_refresh(REFRESH._replace(by_day=rows[2:]))  # gone: back to the wildcard
         self.assertEqual((model.currentText(), model.currentData()), ("All", None))
-        self.assertEqual(self.shown(), [("D:\\made\\up", "7", [("2026-12-15", "7")])])
+        self.assertEqual(self.shown(), [("D:\\made\\up", "20", [("2026-12-15", "20")])])
 
     def test_a_chosen_value_gone_after_a_refresh_goes_back_to_all(self):
         self.window.show_refresh(REFRESH)

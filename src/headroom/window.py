@@ -121,6 +121,14 @@ def project_label(folder: str, cwd: str | None, short: bool = False) -> str:
     return (PureWindowsPath(cwd).name or cwd) if short else cwd
 
 
+def filter_label(label: str) -> str:
+    """A value as a filter lists it. One that is "All", or starts with a quote mark, is quoted with its quote marks
+    doubled, as in CSV, so no value reads as the wildcard All or as another value (PR #16 reviews 1 and 2)."""
+    if label == "All" or label.startswith('"'):
+        return '"' + label.replace('"', '""') + '"'
+    return label
+
+
 def day_label(moment: datetime) -> str:
     """The local date, as "Dec 8"."""
     at = moment.astimezone()
@@ -524,8 +532,7 @@ def projects_page() -> tuple[QWidget, list[Show]]:
                 box.addItem("All")  # no data: matches every row
                 for value in sorted({row[1 + index] for row in rows if row[-1] > 0}):  # values with tokens (AID-031)
                     label = HARNESSES.get(value, value) if FILTERS[index] == "Harness" else value
-                    # Quoted, so a value named All never reads as the wildcard; its data stays the value.
-                    box.addItem(f'"{label}"' if label == "All" else label, value)
+                    box.addItem(filter_label(label), value)  # the data stays the value, for matching
                 box.setCurrentIndex(max(box.findData(chosen), 0))  # a value that is gone goes back to All
         draw()
 
