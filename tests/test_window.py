@@ -550,6 +550,63 @@ class MainWindowTest(unittest.TestCase):
         QTest.keyClick(tree, Qt.Key.Key_Return)  # a day row has nothing to open
         self.assertTrue(project.isExpanded())
 
+    def test_the_keyboard_reaches_the_filters_then_the_tree_and_moves_through_both(self):
+        # PR #16 review 1: keys alone, in the order README's Keyboard section gives, as on a real window.
+        rows = [
+            day_row(14, counts=(1, 0, 0, 0)),
+            day_row(15, effort="high", counts=(10, 0, 0, 0)),
+            day_row(15, model="gpt-made-up", effort="unknown", harness="pi", counts=(100, 0, 0, 0)),
+            day_row(15, harness="pi", project="D--other", cwd=None, counts=(1000, 0, 0, 0)),
+        ]
+        self.window.show_refresh(REFRESH._replace(by_day=rows))
+        self.window.show()
+        self.addCleanup(self.window.close)
+        self.window.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(self.window))
+        tabs = self.window.findChild(QTabWidget)
+        model, effort, harness = self.filters()
+        tree = self.tree()
+
+        def press(key: Qt.Key):
+            """Press a key where the focus is, and return where the focus is then."""
+            QTest.keyClick(APP.focusWidget(), key)
+            return APP.focusWidget()
+
+        self.assertIs(press(Qt.Key.Key_Tab), tabs.tabBar())
+        for _ in range(3):  # Home, Limits, Tokens, Projects
+            press(Qt.Key.Key_Right)
+        self.assertEqual(tabs.tabText(tabs.currentIndex()), "Projects")
+        self.assertIs(press(Qt.Key.Key_Tab), model)
+        self.assertEqual(
+            self.shown(),
+            [
+                ("D--other", "1,000", [("2026-12-15", "1,000")]),
+                ("D:\\made\\up", "111", [("2026-12-15", "110"), ("2026-12-14", "1")]),
+            ],
+        )
+
+        self.assertIs(press(Qt.Key.Key_Down), model)
+        self.assertEqual(model.currentText(), "claude-opus-5-5")
+        self.assertEqual(
+            self.shown(),
+            [
+                ("D--other", "1,000", [("2026-12-15", "1,000")]),
+                ("D:\\made\\up", "11", [("2026-12-15", "10"), ("2026-12-14", "1")]),
+            ],
+        )
+
+        self.assertIs(press(Qt.Key.Key_Tab), effort)
+        self.assertIs(press(Qt.Key.Key_Tab), harness)
+        self.assertIs(press(Qt.Key.Key_Tab), tree)
+        project = tree.topLevelItem(1)  # D:\made\up
+        for key in (Qt.Key.Key_Down, Qt.Key.Key_Right, Qt.Key.Key_Down, Qt.Key.Key_Down):
+            press(key)  # to the second project, open it, then to its second day
+        self.assertTrue(project.isExpanded())
+        day = tree.currentItem()
+        self.assertEqual((day.parent().text(0), day.text(0)), ("D:\\made\\up", "2026-12-14"))
+        press(Qt.Key.Key_Left)
+        self.assertEqual(tree.currentItem().text(0), "D:\\made\\up")
+
     def test_the_filters_start_at_all_and_are_reached_with_tab(self):
         for box in self.filters():  # found by their accessible names
             self.assertEqual(box.currentText(), "All")
