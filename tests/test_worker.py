@@ -15,13 +15,14 @@ from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Q
 import duckdb
 
 from headroom import archive as archive_module
+from headroom import limits as limits_module
 from headroom import worker as worker_module
 from headroom.limits import LimitReading
 from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
 from headroom.paths import app_data_dir, is_link
 from headroom.worker import RefreshWorker
 from tests.test_archive import make_dir_link
-from tests.test_limits import CODEX, CODEX_GOOD, GOOD, WEEK_RESET, WRITTEN, status
+from tests.test_limits import CODEX, CODEX_GOOD, GOOD, WEEK_RESET, WRITTEN, file_time_fails, status
 from tests.test_sessions import assistant, pi_header, pi_message
 
 # Signals between threads and QLockFile's owner check need an application object.
@@ -93,12 +94,46 @@ class RefreshWorkerTest(unittest.TestCase):
         self.status_path.write_text(json.dumps(status()), encoding="utf-8")
         os.utime(self.status_path, (WRITTEN.timestamp(), WRITTEN.timestamp()))
 
-    def write_codex(self, data=CODEX, path=None):
+    def write_codex(self, data=CODEX, path=None, written=WRITTEN):
         """A made-up codex-limit-last.json, as pi/codex-limit-file.js writes it."""
         path = path or self.codex_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
-        os.utime(path, (WRITTEN.timestamp(), WRITTEN.timestamp()))
+        os.utime(path, (written.timestamp(), written.timestamp()))
+
+    def test_a_codex_file_time_that_cannot_be_converted_keeps_codex_and_claude_and_tokens_still_advance(self):
+        # PR #17 review F2: the error escaped the refresh, so Claude's readings and the token counts stopped too.
+        self.write_session(assistant("msg_0", "req_0"))
+        self.write_status()
+        self.write_codex()
+        self.worker.run_cycle()
+        last_codex = CODEX_GOOD
+
+        for n, error in enumerate((OSError, OverflowError, ValueError), start=1):
+            with self.subTest(error=error.__name__):
+                codex_time = WRITTEN + timedelta(minutes=n)
+                claude_time = codex_time + timedelta(seconds=30)
+                self.write_session(assistant(f"msg_{n}", f"req_{n}"))
+                self.status_path.write_text(json.dumps(status(five=20 + n)), encoding="utf-8")
+                os.utime(self.status_path, (claude_time.timestamp(), claude_time.timestamp()))
+                self.write_codex({"rate_limits": {"five_hour": {"used_percentage": 50 + n, "resets_at": 1797300600}}},
+                                 written=codex_time)
+
+                with mock.patch.object(limits_module, "datetime", file_time_fails(error, codex_time)):
+                    self.worker.run_cycle()
+
+                self.assertEqual(self.failures, [])
+                result = self.results[-1]
+                self.assertEqual(result.codex_limits, last_codex)
+                self.assertEqual(result.limits["five_hour"].updated_at, claude_time)
+                self.assertEqual(result.limits["five_hour"].used_percentage, 20 + n)
+                self.assertEqual(result.totals[-1], 100 * (n + 1))
+
+                self.worker.run_cycle()  # the same file, now with a time that converts
+
+                recovered = LimitReading(codex_time, 50.0 + n, CODEX_GOOD["five_hour"].resets_at)
+                last_codex = {**last_codex, "five_hour": recovered}
+                self.assertEqual(self.results[-1].codex_limits, last_codex)
 
     def test_a_refresh_carries_both_agents_readings(self):
         self.write_session(assistant("msg_1", "req_1"))

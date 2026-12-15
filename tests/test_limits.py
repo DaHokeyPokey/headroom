@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
+from headroom import limits as limits_module
 from headroom import store
 from headroom.limits import LimitReading, LimitTracker
 from tests.test_archive import make_dir_link
@@ -43,6 +44,20 @@ CODEX_GOOD = {
     "five_hour": LimitReading(WRITTEN, 42.0, datetime.fromtimestamp(1797300600, UTC)),
     "seven_day": LimitReading(WRITTEN, 12.0, datetime.fromtimestamp(1797883200, UTC)),
 }
+
+
+def file_time_fails(error: type[Exception], file_time: datetime) -> type[datetime]:
+    """A stand-in for limits.datetime that cannot convert one file time, as for an unsupported modification time.
+    Every other time, such as a reset time, still converts."""
+
+    class FileTimeFails(datetime):
+        @classmethod
+        def fromtimestamp(cls, timestamp, tz=None):
+            if timestamp == file_time.timestamp():
+                raise error("made-up unsupported file time")
+            return datetime.fromtimestamp(timestamp, tz)
+
+    return FileTimeFails
 
 
 class LimitTrackerTest(unittest.TestCase):
@@ -140,6 +155,21 @@ class LimitTrackerTest(unittest.TestCase):
 
         self.assertEqual(self.tracker.refresh(), GOOD)
         self.assertEqual(self.tracker.file_state, "found")
+
+    def test_a_file_time_that_cannot_be_converted_keeps_last_good_values(self):
+        # PR #17 review F2: the error escaped the reader and failed the whole refresh.
+        self.write(status())
+        self.tracker.refresh()
+        odd = datetime(2026, 11, 11, 10, 7, tzinfo=UTC)
+        self.write(status(five=50), written=odd)
+
+        for error in (OSError, OverflowError, ValueError):
+            with self.subTest(error=error.__name__):
+                with mock.patch.object(limits_module, "datetime", file_time_fails(error, odd)):
+                    self.assertEqual(self.tracker.refresh(), GOOD)
+                self.assertEqual(self.tracker.file_state, "found")
+
+        self.assertEqual(self.tracker.refresh()["five_hour"], LimitReading(odd, 50.0, GOOD["five_hour"].resets_at))
 
     def test_file_without_rate_limits_keeps_last_good_values(self):
         self.write(status())

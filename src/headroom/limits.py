@@ -80,7 +80,9 @@ class LimitTracker:
             return None  # rewritten while being read; the next refresh gets one whole version
         try:
             return datetime.fromtimestamp(before.st_mtime, UTC), json.loads(text)["rate_limits"]
-        except (ValueError, KeyError, TypeError, RecursionError):  # very deep nesting raises RecursionError
+        # Very deep nesting raises RecursionError. A file time datetime cannot hold raises OverflowError, OSError
+        # or ValueError; like a bad reset time, it keeps the last good reading, and the file stays "found".
+        except (ValueError, KeyError, TypeError, RecursionError, OverflowError, OSError):
             return None
 
     def _inspect(self) -> bool:
