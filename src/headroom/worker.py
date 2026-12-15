@@ -187,8 +187,6 @@ class RefreshWorker(QObject):
     def _read_archive(self) -> None:
         """Read new or changed archived files into the database, or raise."""
         files = [(path, _version(path)) for path in _archived_files(self._archive)]
-        # Oldest change first, so each project's label is its path as recorded last (D-077, AID-036).
-        files.sort(key=lambda file: (file[1][0], file[0]))
         # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
         # lost it. A rebuild would drop its rows, and any refresh would show the archive as whole, so it fails (D-051).
         scanned = {path for path, _ in files}
@@ -226,6 +224,9 @@ class RefreshWorker(QObject):
             changed = files
             later = self._recorded_cwds(files)
         projects = _projects(self._archive, later)
+        # Oldest change first, so each project's label is its path as recorded last (D-077, AID-036). Only the files
+        # read are sorted, so an idle refresh sorts nothing.
+        changed = sorted(changed, key=lambda file: (file[1][0], file[0]))
         seen, problems = ({}, {}) if rebuild else (dict(self._seen), dict(self._problems))
         # One transaction for the clear and every file's rows and checkpoint, so a failure leaves the database and
         # this cache as they were, and the next refresh starts from the same point (D-050).
