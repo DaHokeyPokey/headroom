@@ -1,9 +1,10 @@
 // Headroom's Codex limit companion for Pi 1.10 or newer. Copy it into ~/.pi/agent/extensions/.
 //
-// Codex sends its 5-hour and weekly limits with every reply, and Pi hands them to extensions as a
-// provider_stream_event. This extension only listens: it saves them to ~/.pi/agent/codex-limit-last.json in the
-// rate_limits shape of Claude Code's statusline-last.json, so Headroom reads both files the same way. It makes no
-// network calls, reads no login token, email, or plan, never touches auth.json, and runs no timers.
+// Each Codex reply carries its 5-hour limit, its weekly limit, or both, and Pi hands them to extensions as a
+// provider_stream_event. This extension only listens: it saves the windows a reply carries to
+// ~/.pi/agent/codex-limit-last.json in the rate_limits shape of Claude Code's statusline-last.json, so Headroom
+// reads both files the same way and keeps the last good reading for each window. It makes no network calls, reads
+// no login token, email, or plan, never touches auth.json, and runs no timers.
 
 import fs from "node:fs";
 import os from "node:os";

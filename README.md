@@ -65,7 +65,7 @@ The tests for `pi/codex-limit-file.js` run it under Node with a temporary home f
 
 ## Codex limits from Pi
 
-Codex sends its 5-hour and weekly limits with every reply, and Pi Agent 1.10 or newer hands them to extensions. To let Headroom see them, copy `pi/codex-limit-file.js` from this repository into `~/.pi/agent/extensions/` and restart Pi. It needs no other plugin. The extension only listens: when a Codex reply brings new numbers, it saves them to `~/.pi/agent/codex-limit-last.json`, and Headroom reads that file on every refresh and stores the readings next to Claude's. The extension makes no network calls and never reads Pi's login, `auth.json`, your email, or your plan. The Codex numbers update only while you use Codex in Pi; in between, Headroom keeps the last reading. Headroom stores the Codex readings but does not show them yet.
+Each Codex reply carries its 5-hour limit, its weekly limit, or both, and Pi Agent 1.10 or newer hands them to extensions. To let Headroom see them, copy `pi/codex-limit-file.js` from this repository into `~/.pi/agent/extensions/` and restart Pi. It needs no other plugin. The extension only listens: when a Codex reply brings new numbers, it saves them to `~/.pi/agent/codex-limit-last.json`, and Headroom reads that file on every refresh and stores the readings next to Claude's. The extension makes no network calls and never reads Pi's login, `auth.json`, your email, or your plan. The Codex numbers update only while you use Codex in Pi. Headroom keeps the last good reading for each window, so a reply that carries only one window leaves the other as it was, and between Codex sessions both stay at their last values. Headroom stores the Codex readings but does not show them yet.
 
 ## Tokens page
 
