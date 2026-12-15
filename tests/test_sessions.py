@@ -1,9 +1,11 @@
 """Session parsing tests. Temporary folders and made-up session lines only."""
 
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from headroom import sessions
 from headroom.sessions import TokenRow
@@ -325,6 +327,31 @@ class ReadTokenRowsTest(unittest.TestCase):
         for size, cwd in ((len(first), None), (len(first) + 20, None), (path.stat().st_size, "D:\\made\\up")):
             with self.subTest(size=size):  # the second size cuts the cwd line off
                 self.assertEqual(sessions.recorded_cwd(self.archive, path, size), cwd)
+
+    def test_recorded_cwd_never_fetches_a_long_line_past_its_size(self):
+        # PR #18 review 1 (P2): a long line appended after the size read before is not read in full only to be cut off.
+        first = json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
+        long_line = assistant()
+        long_line["message"]["content"][0]["text"] = "x" * 4_000_000
+        self.read(first, long_line, rel="D--made-up/sess-1.jsonl")
+        path = self.archive / "D--made-up" / "sess-1.jsonl"
+        fetched = []
+
+        class CountedFile(io.FileIO):
+            """The file as the disk gives it, counting every byte fetched."""
+
+            def readinto(self, buffer):
+                count = super().readinto(buffer)
+                fetched.append(count or 0)
+                return count
+
+        def counted_open(file, mode):
+            return io.BufferedReader(CountedFile(file))
+
+        with mock.patch.object(sessions, "open", counted_open, create=True):
+            self.assertIsNone(sessions.recorded_cwd(self.archive, path, len(first)))
+
+        self.assertLessEqual(sum(fetched), len(first) + io.DEFAULT_BUFFER_SIZE)  # at most one buffer past the size
 
     def test_effort_comes_from_per_turn_effort_then_effort(self):
         # AID-012: both sit on each assistant entry; perTurnEffort wins, and a response with neither is "unknown".

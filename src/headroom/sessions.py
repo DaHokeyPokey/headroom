@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 
 log = logging.getLogger(__name__)
 
@@ -127,11 +127,7 @@ def _entries(path: Path, size: int | None = None) -> Iterator[tuple[dict | None,
     """Each line's JSON object, or None when the line fails the format check, and whether the line ended with a
     newline. Blank lines are skipped. Given a size, only the file's first size bytes are read."""
     with open(path, "rb") as f:
-        for raw in f:
-            if size is not None:
-                if size <= 0:
-                    break
-                raw, size = raw[:size], size - len(raw)
+        for raw in f if size is None else _first_lines(f, size):
             # Only the last line can lack a newline. Cut off mid-write (even mid-character), it is skipped without
             # counting and read in full after the next archive copy (CSC-004). A complete one decodes and is kept.
             complete = raw.endswith(b"\n")
@@ -150,6 +146,14 @@ def _entries(path: Path, size: int | None = None) -> Iterator[tuple[dict | None,
                     yield None, complete
                 continue
             yield (entry if isinstance(entry, dict) else None), complete
+
+
+def _first_lines(f: BinaryIO, size: int) -> Iterator[bytes]:
+    """The lines in a file's first size bytes, the last one cut off there. Each read asks for no more than the bytes
+    left, so a long line past them is never fetched (PR #18 review 1)."""
+    while size > 0 and (raw := f.readline(size)):
+        size -= len(raw)
+        yield raw
 
 
 def _keep(rows: dict[tuple[str, str], TokenRow], row: TokenRow) -> None:
