@@ -377,6 +377,29 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(second.by_slice, first.by_slice)
         self.assertEqual((second.by_day, second.by_project), (first.by_day, first.by_project))
 
+    def test_a_failed_day_query_keeps_the_whole_last_token_read_and_the_next_refresh_recovers(self):
+        # PR #16 review 1: the token queries are kept as one read, so no page shows totals from two refreshes.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.worker.run_cycle()
+        self.write_session(assistant("msg_2", "req_2"))  # the totals change
+
+        with mock.patch.object(worker_module.store, "tokens_by_day", side_effect=RuntimeError(SECRET)):
+            with self.assertLogs("headroom", level="ERROR") as logs:
+                self.worker.run_cycle()
+        self.worker.run_cycle()
+
+        self.assertEqual(self.failures, [])
+        first, failed, recovered = self.results
+        self.assertEqual(failed.archive_error, "RuntimeError")
+        self.assertNotIn(SECRET, "\n".join(logs.output))
+        # Time, totals, slices, days, and projects, all from the last good read.
+        self.assertEqual(failed[:5], first[:5])
+        self.assertEqual(first.totals, (10, 20, 30, 40, 100))
+        self.assertIsNone(recovered.archive_error)
+        self.assertEqual(recovered.totals, (20, 40, 60, 80, 200))
+        self.assertEqual([row[-1] for row in recovered.by_day], [200])
+        self.assertEqual(recovered.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
+
     def test_a_failed_limit_read_still_copies_and_reads_the_sessions(self):
         # Claude Code deletes its old session files, so a failing limit read must not stop the copy (AID-022).
         self.write_session(assistant("msg_1", "req_1"))
