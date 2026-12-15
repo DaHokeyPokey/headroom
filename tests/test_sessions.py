@@ -411,10 +411,13 @@ class ProjectNameTest(unittest.TestCase):
             (("D:\\work\\app", "d:/WORK/app/", "D:\\Work\\App\\\\"), "d:\\work\\app"),
             (("D:\\", "d:/"), "d:\\"),
             (("\\\\server\\share\\", "\\\\Server\\Share", "//server/share/"), "\\\\server\\share\\"),
+            # PR #18 review 2 (R2-L1): a bare drive means that drive's current folder, not its root.
+            (("D:", "d:"), "d:"),
         ):
             for cwd in cwds:
                 with self.subTest(cwd=cwd):
                     self.assertEqual(sessions.project_key(cwd), key)
+        self.assertNotEqual(sessions.project_key("D:"), sessions.project_key("D:\\"))
 
     def test_names_without_a_drive_letter_are_unchanged(self):
         for name in ("D--work-app", "-home-me-app", "--server-share-app", "dd--app", "d-app"):
