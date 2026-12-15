@@ -27,12 +27,22 @@ function resetSeconds(window) {
   return isNumber(after) && after >= 0 ? Math.round(Date.now() / 1000 + after) : undefined;
 }
 
-// The file's text, or null when it cannot be read, which counts as different.
-function readText(file) {
+// Whether the file holds exactly these bytes, reading no more than their length. It is opened without following a
+// link where the platform can (Windows cannot) and without waiting on a pipe. A read error counts as different.
+function holds(file, bytes) {
   try {
-    return fs.readFileSync(file, "utf8");
+    const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+    const descriptor = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(descriptor);
+      if (!opened.isFile() || opened.size !== bytes.length) return false;
+      const found = Buffer.alloc(bytes.length);
+      return fs.readSync(descriptor, found, 0, bytes.length, 0) === bytes.length && found.equals(bytes);
+    } finally {
+      fs.closeSync(descriptor);
+    }
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -57,10 +67,23 @@ export default function (pi) {
       for (const name of WINDOWS.values()) if (name in found) rateLimits[name] = found[name];
       if (Object.keys(rateLimits).length === 0) return;
       const text = JSON.stringify({ rate_limits: rateLimits });
-      const folder = path.join(os.homedir(), ".pi", "agent");
+      const piFolder = path.join(os.homedir(), ".pi");
+      const folder = path.join(piFolder, "agent");
       const destination = path.join(folder, "codex-limit-last.json");
-      // Compared with the file itself, not this session's last write: other Pi sessions write the same file.
-      if (text === readText(destination)) return;
+      // Checked without following links, as Headroom checks them (AID-039): a linked ~/.pi or ~/.pi/agent, or a file
+      // that is a link or not a plain file, skips the event, so nothing is read or written through a link.
+      if (![piFolder, folder].every((item) => fs.lstatSync(item).isDirectory())) return;
+      let existing = null;
+      try {
+        existing = fs.lstatSync(destination);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error; // only a missing file is created
+      }
+      if (existing && !existing.isFile()) return;
+      // Compared with the file itself, not this session's last write: other Pi sessions write the same file. Only a
+      // file the size of the new text can match, so a larger one is never read.
+      const bytes = Buffer.from(text);
+      if (existing?.size === bytes.length && holds(destination, bytes)) return;
       // A new name each time, created only if nothing is there yet ("wx"), so a file or link already at that name
       // is never written through or removed.
       const unique = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;

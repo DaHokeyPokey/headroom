@@ -17,13 +17,14 @@ from unittest import mock
 
 from headroom import store
 from headroom.limits import LimitReading, LimitTracker
-from headroom.paths import codex_limit_file
+from headroom.paths import codex_limit_file, is_link
+from tests.test_archive import make_dir_link
 
 NODE = shutil.which("node")
 COMPANION = Path(__file__).resolve().parent.parent / "pi" / "codex-limit-file.js"
 
 # Loads the companion, hands it each event as Pi would, and prints what each event wrote (null when it left the
-# file as it was) and the files left in ~/.pi/agent. The file is never deleted between events: a write shows as a
+# file as it was), the files left in ~/.pi/agent, and the paths each event opened or read in full. The file is never deleted between events: a write shows as a
 # new file id, time, or size. Events go to registration A, or to B when sent as ["B", event]. These strings are
 # harness steps, not events:
 #   "make agent folder": replace the file at ~/.pi/agent with a folder
@@ -52,6 +53,16 @@ fs.renameSync = (from, to) => {
   }
   return realRename(from, to);
 };
+// The paths the companion opens or reads in full while it handles each event.
+const opened = [];
+let handling = false;
+for (const name of ["openSync", "readFileSync"]) {
+  const real = fs[name];
+  fs[name] = (target, ...rest) => {
+    if (handling && typeof target === "string") opened.at(-1).push(target);
+    return real(target, ...rest);
+  };
+}
 // Two registrations share the home, as two Pi sessions do. An event goes to A, or to B when sent as ["B", event].
 const sessions = { A: [], B: [] };
 const { default: register } = await import(pathToFileURL(companion).href);
@@ -81,13 +92,16 @@ for (const event of JSON.parse(events)) {
   } else {
     const [session, sent] = Array.isArray(event) ? event : ["A", event];
     const before = stamp();
+    opened.push([]);
+    handling = true;
     for (const [name, handler] of sessions[session]) if (name === "provider_stream_event") await handler(sent, {});
+    handling = false;
     const after = stamp();
     written.push(after !== null && after !== before ? JSON.parse(fs.readFileSync(file, "utf8")) : null);
   }
 }
 const files = fs.existsSync(agent) && fs.statSync(agent).isDirectory() ? fs.readdirSync(agent).sort() : null;
-console.log(JSON.stringify({ written, files }));
+console.log(JSON.stringify({ written, files, opened }));
 """
 
 FIVE = {"used_percent": 42, "window_minutes": 300, "reset_at": 1797300600, "reset_after_seconds": 3600}
@@ -112,16 +126,20 @@ class CodexCompanionTest(unittest.TestCase):
         self.agent = self.home / ".pi" / "agent"
         self.agent.mkdir(parents=True)
 
-    def run_companion(self, *events) -> dict:
+    def run_companion(self, *events, home=None) -> dict:
+        """The harness's written and files. The paths each event opened or read in full are left in self.opened."""
+        home = home or self.home
         result = subprocess.run(
-            [NODE, "--input-type=module", "-e", HARNESS, str(self.home), str(COMPANION), json.dumps(events)],
-            env={**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home)},
+            [NODE, "--input-type=module", "-e", HARNESS, str(home), str(COMPANION), json.dumps(events)],
+            env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)},
             capture_output=True,
             text=True,
             timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)
+        output = json.loads(result.stdout)
+        self.opened = output.pop("opened")
+        return output
 
     def test_a_rate_limits_event_writes_both_windows(self):
         self.assertEqual(self.run_companion(codex_event()), {"written": [BOTH], "files": ["codex-limit-last.json"]})
@@ -256,6 +274,64 @@ class CodexCompanionTest(unittest.TestCase):
         self.assertEqual(result["written"], [BOTH, None, changed_file])
         self.assertEqual(result["files"], [".codex-limit-last.1.tmp", "codex-limit-last.json"])
         self.assertEqual(other.read_text(encoding="utf-8"), "made-up entry")
+
+    def test_a_link_on_the_way_to_the_file_is_never_read_or_written_through(self):
+        # PR #17 review round 2: as Headroom refuses them (AID-039), a linked ~/.pi, ~/.pi/agent, or file skips the
+        # event, so nothing is opened through it. Once the path is put right, the next event writes as usual.
+        def linked_pi(home, elsewhere):
+            (elsewhere / "agent").mkdir(parents=True)
+            make_dir_link(elsewhere, home / ".pi")
+            return elsewhere / "agent" / "codex-limit-last.json", home / ".pi"
+
+        def linked_agent(home, elsewhere):
+            elsewhere.mkdir()
+            (home / ".pi").mkdir()
+            make_dir_link(elsewhere, home / ".pi" / "agent")
+            return elsewhere / "codex-limit-last.json", home / ".pi" / "agent"
+
+        def linked_file(home, elsewhere):
+            elsewhere.mkdir()
+            (home / ".pi" / "agent").mkdir(parents=True)
+            link = home / ".pi" / "agent" / "codex-limit-last.json"
+            try:
+                os.symlink(elsewhere / "codex-limit-last.json", link)
+            except OSError:
+                self.skipTest("creating a file symlink needs Developer Mode or admin on Windows")
+            return elsewhere / "codex-limit-last.json", link
+
+        for index, make in enumerate((linked_pi, linked_agent, linked_file)):
+            with self.subTest(case=make.__name__):
+                home, elsewhere = self.home.parent / f"home-{index}", self.home.parent / f"elsewhere-{index}"
+                home.mkdir()
+                sentinel, link = make(home, elsewhere)
+                sentinel.write_text("made-up sentinel", encoding="utf-8")
+
+                self.assertEqual(self.run_companion(codex_event(), home=home)["written"], [None])
+                self.assertEqual(self.opened, [[]])
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "made-up sentinel")
+                self.assertTrue(is_link(link))
+
+                link.unlink()  # removes the link itself, never its target
+                (home / ".pi" / "agent").mkdir(parents=True, exist_ok=True)
+
+                self.assertEqual(self.run_companion(codex_event(), home=home)["written"], [BOTH])
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "made-up sentinel")
+
+    def test_a_folder_or_an_oversized_file_at_the_files_path_is_never_read(self):
+        # PR #17 review round 2: only a plain file the size of the new text can match, and only then is it read, so
+        # a folder or a huge file can neither stall Pi nor be read in full. A folder also skips the write.
+        destination = self.agent / "codex-limit-last.json"
+        destination.mkdir()
+
+        self.assertEqual(self.run_companion(codex_event())["written"], [None])
+        self.assertEqual(self.opened, [[]])
+        self.assertTrue(destination.is_dir())
+
+        destination.rmdir()
+        destination.write_bytes(b"x" * 2_000_000)
+
+        self.assertEqual(self.run_companion(codex_event())["written"], [BOTH])
+        self.assertNotIn(destination, [Path(opened) for opened in self.opened[0]])
 
     def test_limit_tracker_reads_the_companions_file_with_the_same_numbers(self):
         self.run_companion(codex_event({**FIVE, "used_percent": 42.5}))
