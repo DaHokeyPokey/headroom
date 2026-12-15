@@ -280,12 +280,16 @@ class CodexCompanionTest(unittest.TestCase):
         other.write_text("made-up entry", encoding="utf-8")
         changed = codex_event({**FIVE, "used_percent": 43})
 
-        result = self.run_companion(codex_event(), "fail the next rename", changed, changed)
+        result = self.run_companion(codex_event(), "fail the next rename", changed)
 
-        changed_file = {"rate_limits": {"five_hour": {**FIVE_FILE, "used_percentage": 43}, "seven_day": WEEK_FILE}}
-        self.assertEqual(result["written"], [BOTH, None, changed_file])
+        self.assertEqual(result["written"], [BOTH, None])
+        # Checked before the retry, which would hide a deleted file (PR #17 review round 2).
+        self.assertEqual(json.loads((self.agent / "codex-limit-last.json").read_text(encoding="utf-8")), BOTH)
         self.assertEqual(result["files"], [".codex-limit-last.1.tmp", "codex-limit-last.json"])
         self.assertEqual(other.read_text(encoding="utf-8"), "made-up entry")
+
+        changed_file = {"rate_limits": {"five_hour": {**FIVE_FILE, "used_percentage": 43}, "seven_day": WEEK_FILE}}
+        self.assertEqual(self.run_companion(changed)["written"], [changed_file])
 
     def test_a_failed_read_skips_the_event_and_the_next_reply_writes(self):
         # PR #17 review round 2: a read error is not a missing file, so an identical reading is not written again
