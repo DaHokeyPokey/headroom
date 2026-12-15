@@ -147,3 +147,46 @@ QScrollBar::add-line:vertical,
 QScrollBar::sub-line:vertical {
     height: 0;
 }
+
+/* The Tokens page's graph controls. */
+QPushButton,
+QComboBox {
+    background: #111318;
+    border: 1px solid #2a2e38;
+    border-radius: 8px;
+    padding: 6px 12px;
+}
+
+QPushButton:hover,
+QComboBox:hover {
+    background: #2a2e38;
+}
+
+QPushButton:focus,
+QComboBox:focus {
+    border-color: #7c8cff;
+}
+
+QPushButton:disabled {
+    background: transparent;
+    color: #8b93a7;
+}
+
+QComboBox QAbstractItemView {
+    background: #181b22;
+    border: 1px solid #2a2e38;
+    selection-background-color: #2a2e38;
+    selection-color: #e8eaf0;
+    outline: none;
+}
+
+/* The graph draws on its card. Qt Charts ignores this file, so window.py sets the graph's own colours. */
+QChartView {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+}
+
+QChartView:focus {
+    border-color: #7c8cff;
+}

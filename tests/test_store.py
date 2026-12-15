@@ -2,7 +2,7 @@
 
 import tempfile
 import unittest
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -70,10 +70,10 @@ class StoreTest(unittest.TestCase):
         def dump(con):
             con.execute("SET TimeZone = 'America/Chicago'")
             rows = con.execute("SELECT * EXCLUDE (timestamp), epoch(timestamp) FROM token_usage").fetchall()
-            return rows, store.tokens_by_day(con)
+            return rows, store.tokens_by_slice(con, T0)
 
         self.assertEqual(dump(self.con), dump(rebuilt))
-        self.assertEqual(dump(self.con)[1], [(date(2026, 11, 12), 1, 9, 0, 0, 10)])
+        self.assertEqual(dump(self.con)[1], [(0, "claude-test", "xhigh", "claude-code", "D--made-up", None, 10)])
 
     def test_full_tie_stores_the_same_row_in_any_order(self):
         a = row(project="D--a", tokens=(1, 10, 0, 0))
@@ -94,7 +94,7 @@ class StoreTest(unittest.TestCase):
 
         self.assertEqual(store.token_totals(self.con), (2 * big, big, big, big, 5 * big))
         self.assertEqual(store.tokens_by_project(self.con)[0][-1], 5 * big)
-        self.assertEqual(store.tokens_by_day(self.con)[0][-1], 5 * big)
+        self.assertEqual(store.tokens_by_slice(self.con, T0)[0][-1], 5 * big)
 
     def test_empty_store_totals_are_zero(self):
         store.add_token_rows(self.con, [])
@@ -109,19 +109,32 @@ class StoreTest(unittest.TestCase):
 
         self.assertEqual(store.token_totals(self.con), (11, 22, 33, 44, 110))
 
-    def test_tokens_by_day_use_the_local_day(self):
+    def test_slices_are_24_hours_from_the_anchor_by_model_effort_harness_and_project(self):
+        # AID-022: slice 0 starts at the anchor and slice -1 ends at it, whatever the time zone.
         self.con.execute("SET TimeZone = 'America/Chicago'")
+        anchor = datetime(2026, 11, 16, 13, tzinfo=UTC)
         store.add_token_rows(
             self.con,
             [
-                row(ts="2026-11-11T03:00:00Z"),  # 21:00 on Nov 10 in Chicago
-                row(msg="msg_2", ts="2026-11-11T18:00:00Z"),
+                row(msg="msg_1", ts="2026-11-15T12:59:59.999Z"),  # the last moment of slice -2
+                row(msg="msg_2", ts="2026-11-15T13:00:00Z"),  # the first moment of slice -1
+                row(msg="msg_3", ts="2026-11-16T12:59:59.999Z", tokens=(5, 5, 5, 5)),  # the last moment of -1
+                row(msg="msg_4", ts="2026-11-16T03:00:00Z", project="D--Projects-a"),
+                row(msg="msg_5", ts="2026-11-16T03:00:00Z")._replace(model="other", harness="pi", effort="high"),
+                row(msg="msg_6", ts="2026-11-16T13:00:00Z"),  # the first moment of slice 0
             ],
         )
+        store.save_project_cwd(self.con, "D--Projects-a", "D:\\Projects\\a")
 
         self.assertEqual(
-            store.tokens_by_day(self.con),
-            [(date(2026, 11, 10), 1, 2, 3, 4, 10), (date(2026, 11, 11), 1, 2, 3, 4, 10)],
+            store.tokens_by_slice(self.con, anchor),
+            [
+                (-2, "claude-test", "xhigh", "claude-code", "D--made-up", None, 10),
+                (-1, "claude-test", "xhigh", "claude-code", "D--Projects-a", "D:\\Projects\\a", 10),
+                (-1, "claude-test", "xhigh", "claude-code", "D--made-up", None, 30),
+                (-1, "other", "high", "pi", "D--made-up", None, 10),
+                (0, "claude-test", "xhigh", "claude-code", "D--made-up", None, 10),
+            ],
         )
 
     def test_project_totals_add_up_and_show_only_matching_cwd(self):

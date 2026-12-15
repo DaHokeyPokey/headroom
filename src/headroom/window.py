@@ -1,18 +1,22 @@
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from pathlib import PureWindowsPath
 
+from PySide6.QtCharts import QBarCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
 from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt, Slot
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFrame,
     QGridLayout,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QMainWindow,
     QProgressBar,
+    QPushButton,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -39,6 +43,15 @@ FILE_LINES = {
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")  # fixed, so the text never follows the system locale
 COLUMNS = ("Input", "Output", "Cache write", "Cache read", "Total")  # the store's order for its five sums
 HOME_ROWS = (("Input", 0), ("Output", 1), ("Cache read", 3), ("Cache write", 2))  # label, index into the sums
+NO_WEEK_TOKENS = "No tokens in this week"
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")  # fixed, as DAYS
+WEEK, DAY = timedelta(days=7), timedelta(days=1)
+GROUPS = ("Model + effort", "Harness", "Project")  # the graph's Group by choices; the first is the default
+HARNESSES = {"claude-code": "Claude Code", "pi": "Pi"}
+# Qt Charts does not take style.qss, so the graph's colours from the palette are here (AID-023).
+TEXT, MUTED, LINE = "#e8eaf0", "#8b93a7", "#2a2e38"
+LINE_COLORS = ("#7c8cff", "#ffb547", TEXT, MUTED)  # accent, amber, text, muted, largest week total first
+LINE_STYLES = (Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine)  # each round of the colours
 
 # Puts one refresh, or None before the first one, on screen.
 Show = Callable[[Refresh | None, datetime], None]
@@ -103,6 +116,51 @@ def project_label(folder: str, cwd: str | None, short: bool = False) -> str:
     if cwd is None:
         return folder
     return (PureWindowsPath(cwd).name or cwd) if short else cwd
+
+
+def day_label(moment: datetime) -> str:
+    """The local date, as "Dec 8"."""
+    at = moment.astimezone()
+    return f"{MONTHS[at.month - 1]} {at.day}"
+
+
+def week_title(start: datetime) -> str:
+    """A week's local start and end, in 24-hour time like the D-030 stamps: "Dec 8 13:00 – Dec 15 13:00"."""
+    return " – ".join(f"{day_label(moment)} {moment.astimezone():%H:%M}" for moment in (start, start + WEEK))
+
+
+def group_label(group: str, model: str, effort: str, harness: str, project: str, cwd: str | None) -> str:
+    """The line a store.tokens_by_slice row counts towards, under one Group by choice (AID-023)."""
+    if group == "Harness":
+        return HARNESSES.get(harness, harness)
+    if group == "Project":
+        return project_label(project, cwd)
+    return f"{model} · {effort}"
+
+
+def week_lines(rows: list, weeks_back: int, group: str) -> list[tuple[str, list[int]]]:
+    """One line per group with tokens in the week weeks_back before the current window, as its label and its total
+    for each of the 7 days. Largest week total first (AID-023). Rows are store.tokens_by_slice's."""
+    first = -7 * (weeks_back + 1)  # the week's first slice; the current window is slices -7 to -1
+    lines: dict[str, list[int]] = {}
+    for day, *keys, total in rows:
+        if first <= day < first + 7:
+            lines.setdefault(group_label(group, *keys), [0] * 7)[day - first] += total
+    drawn = [(name, points) for name, points in lines.items() if any(points)]
+    return sorted(drawn, key=lambda line: (-sum(line[1]), line[0]))
+
+
+def oldest_week(rows: list) -> int:
+    """How many weeks before the current window the earliest token is; 0 without tokens."""
+    return max(((-day - 1) // 7 for day, *_ in rows), default=0)
+
+
+def axis_unit(top: int) -> tuple[int, str]:
+    """A divisor and label format for the token axis, so its labels read like the cards' numbers."""
+    for size, suffix in ((10**9, "B"), (10**6, "M"), (10**3, "K")):
+        if top >= size:
+            return size, f"%g{suffix}"
+    return 1, "%g"
 
 
 def set_text(label: QLabel, text: str) -> None:
@@ -222,8 +280,8 @@ def new_table(name: str, headers: tuple[str, ...]) -> QTableWidget:
 
 
 def fill_table(table: QTableWidget, rows: list[tuple[str, list[str]]]) -> None:
-    """Replace the rows, given as (key, cells). Selected rows stay selected by key (a project's archive folder or a
-    day) wherever they move and whatever their text becomes; keys that are gone drop out of the selection. The
+    """Replace the rows, given as (key, cells). Selected rows stay selected by key (a project's archive folder)
+    wherever they move and whatever their text becomes; keys that are gone drop out of the selection. The
     current cell, where the arrow keys move from, follows its key the same way."""
     selected = table.selectionModel().selectedRows()
     keep = {table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole) for index in selected}
@@ -280,19 +338,95 @@ def limits_page() -> tuple[QWidget, list[Show]]:
     return page, [show for _, show in cards]
 
 
+def week_card() -> tuple[QFrame, Show]:
+    """A line graph of one weekly limit window's tokens per day, one line per group (D-069). The rows come with each
+    refresh, so choosing a grouping or another week only redraws (AID-022, AID-024)."""
+    card, layout = new_card("Tokens per day")
+    # Tab focus only, so a click shows no focus outline, as on the tab bar.
+    group = QComboBox(accessibleName="Group by", focusPolicy=Qt.FocusPolicy.TabFocus)
+    group.addItems(GROUPS)
+    back = QPushButton("Previous week", accessibleName="Previous week", focusPolicy=Qt.FocusPolicy.TabFocus)
+    forward = QPushButton("Next week", accessibleName="Next week", focusPolicy=Qt.FocusPolicy.TabFocus)
+    title = QLabel()
+    controls = QHBoxLayout()
+    for widget in (QLabel("Group by", objectName="muted"), group):
+        controls.addWidget(widget)
+    controls.addStretch()
+    for widget in (back, title, forward):
+        controls.addWidget(widget)
+    layout.addLayout(controls)
+
+    days, tokens = QBarCategoryAxis(), QValueAxis()
+    chart = QChart(backgroundVisible=False)  # the card shows through
+    for axis, side in ((days, Qt.AlignmentFlag.AlignBottom), (tokens, Qt.AlignmentFlag.AlignLeft)):
+        axis.setLabelsColor(QColor(MUTED))
+        axis.setGridLineColor(QColor(LINE))
+        axis.setLinePenColor(QColor(LINE))
+        chart.addAxis(axis, side)
+    chart.legend().setAlignment(Qt.AlignmentFlag.AlignBottom)
+    chart.legend().setLabelColor(QColor(TEXT))
+    # A Tab stop too, so a screen reader reads its name, which gives the week and grouping.
+    view = QChartView(chart, renderHints=QPainter.RenderHint.Antialiasing, focusPolicy=Qt.FocusPolicy.TabFocus)
+    empty = QLabel(objectName="muted")
+    layout.addWidget(view, 1)
+    layout.addWidget(empty)
+    anchor, rows, weeks_back = None, [], 0  # the shown refresh's slices, and the week shown, as weeks back
+
+    def draw() -> None:
+        lines = week_lines(rows, weeks_back, group.currentText())
+        start = anchor - WEEK * (weeks_back + 1)
+        week = week_title(start)
+        title.setText(week)
+        view.setAccessibleName(f"Tokens per day, {week}, by {group.currentText()}")
+        back.setEnabled(weeks_back < oldest_week(rows))
+        forward.setEnabled(weeks_back > 0)
+        view.setVisible(bool(lines))
+        set_text(empty, "" if lines else NO_WEEK_TOKENS)
+        labels = []
+        for day in range(7):
+            label = day_label(start + DAY * day)
+            # The axis drops a repeated label, and a clock change can start two slices on one date.
+            labels.append(label + "\u200b" * labels.count(label))
+        days.setCategories(labels)
+        top = max((max(points) for _, points in lines), default=0)
+        size, label_format = axis_unit(top)
+        chart.removeAllSeries()
+        for index, (name, points) in enumerate(lines):
+            series = QLineSeries(name=name)
+            pen = QPen(QColor(LINE_COLORS[index % 4]), 2, LINE_STYLES[index // 4 % len(LINE_STYLES)])
+            series.setPen(pen)
+            for day, total in enumerate(points):
+                series.append(day, total / size)
+            chart.addSeries(series)
+            series.attachAxis(days)
+            series.attachAxis(tokens)
+        tokens.setRange(0, top / size or 1)
+        tokens.applyNiceNumbers()
+        tokens.setLabelFormat(label_format)
+
+    def step(weeks: int) -> None:
+        nonlocal weeks_back
+        weeks_back += weeks
+        draw()
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        nonlocal anchor, rows
+        anchor, rows = refresh.by_slice if refresh else (now, [])  # before a refresh, the week ends now
+        draw()
+
+    back.clicked.connect(lambda: step(1))
+    forward.clicked.connect(lambda: step(-1))
+    group.currentIndexChanged.connect(lambda _: draw())
+    return card, show
+
+
 def tokens_page() -> tuple[QWidget, list[Show]]:
     page, grid = new_page()
     card, show_card = token_card()
-    table = new_table("Tokens by day", ("Day", *COLUMNS))
+    graph, show_graph = week_card()
     grid.addWidget(card, 0, 0)
-    grid.addWidget(table, 1, 0, 1, 2)
-
-    def show(refresh: Refresh | None, now: datetime) -> None:
-        days = list(reversed(refresh.by_day)) if refresh else []  # newest first
-        table.setVisible(bool(days))  # the card above says when there is no data
-        fill_table(table, [(str(day), [str(day), *(f"{n:,}" for n in sums)]) for day, *sums in days])
-
-    return page, [show_card, show]
+    grid.addWidget(graph, 1, 0, 1, 2)
+    return page, [show_card, show_graph]
 
 
 def projects_page() -> tuple[QWidget, list[Show]]:

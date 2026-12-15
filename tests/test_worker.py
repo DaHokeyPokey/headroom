@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -15,11 +16,12 @@ import duckdb
 
 from headroom import archive as archive_module
 from headroom import worker as worker_module
+from headroom.limits import LimitReading
 from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
 from headroom.paths import app_data_dir, is_link
 from headroom.worker import RefreshWorker
 from tests.test_archive import make_dir_link
-from tests.test_limits import GOOD, WRITTEN, status
+from tests.test_limits import GOOD, WEEK_RESET, WRITTEN, status
 from tests.test_sessions import assistant, pi_header, pi_message
 
 # Signals between threads and QLockFile's owner check need an application object.
@@ -27,6 +29,7 @@ APP = QCoreApplication.instance() or QCoreApplication([])
 
 PROJECT = "D--made-up"  # the folder name Claude Code gives D:\made\up, the cwd in the made-up lines
 SECRET = "SECRET-CONTENT"  # conversation text; it must never reach a log or a signal
+WEEK = timedelta(days=7)
 
 
 class Catcher(QObject):
@@ -87,6 +90,7 @@ class RefreshWorkerTest(unittest.TestCase):
     def test_one_refresh_archives_reads_stores_and_reads_limits(self):
         self.write_session(assistant("msg_1", "req_1"), assistant("msg_2", "req_2"))
         self.write_status()
+        before = datetime.now(UTC)
 
         self.worker.start()
 
@@ -95,6 +99,12 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())
         self.assertEqual(result.totals, (20, 40, 60, 80, 200))
         self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
+        # AID-022: slices count from the weekly reset, moved on by whole weeks to the first one after now.
+        anchor, rows = result.by_slice
+        self.assertEqual((anchor - GOOD["seven_day"].resets_at) % WEEK, timedelta(0))
+        self.assertTrue(anchor - WEEK <= before < anchor)
+        day = (datetime(2026, 11, 11, 10, tzinfo=UTC) - anchor) // timedelta(days=1)  # the made-up lines' time
+        self.assertEqual(rows, [(day, "claude-test", "unknown", "claude-code", PROJECT, "D:\\made\\up", 200)])
         self.assertEqual(result.limits, GOOD)
         self.assertEqual(result.limit_file_state, "found")
         self.assertEqual(result.format_problems, 0)
@@ -338,7 +348,8 @@ class RefreshWorkerTest(unittest.TestCase):
         self.write_session(assistant("msg_1", "req_1"))
         self.write_status()
         self.worker.run_cycle()
-        self.status_path.write_text(json.dumps(status(five=40)), encoding="utf-8")
+        # A new weekly reset too, so new slices would not match the kept rows.
+        self.status_path.write_text(json.dumps(status(five=40, week_reset=WEEK_RESET + 3600)), encoding="utf-8")
         later = WRITTEN.timestamp() + 60
         os.utime(self.status_path, (later, later))
 
@@ -349,8 +360,21 @@ class RefreshWorkerTest(unittest.TestCase):
         first, second = self.results
         self.assertEqual(second.archive_error, "OSError")
         self.assertEqual(second.limits["five_hour"].used_percentage, 40)
-        # The token cards keep the last good totals and their time.
+        # The token cards keep the last good totals and their time, and the graph its rows with their anchor.
         self.assertEqual((second.refreshed_at, second.totals), (first.refreshed_at, first.totals))
+        self.assertEqual(second.by_slice, first.by_slice)
+
+    def test_a_failed_limit_read_still_copies_and_reads_the_sessions(self):
+        # Claude Code deletes its old session files, so a failing limit read must not stop the copy (AID-022).
+        self.write_session(assistant("msg_1", "req_1"))
+
+        with mock.patch.object(worker_module.LimitTracker, "refresh", side_effect=RuntimeError(SECRET)):
+            with self.assertLogs("headroom", level="ERROR"):
+                self.worker.run_cycle()
+
+        self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())
+        self.assertEqual(self.stored("SELECT count(*) FROM token_usage"), [(1,)])
+        self.assertEqual((self.results, self.failures), ([], ["RuntimeError"]))  # reported as before
 
     def test_a_restart_whose_archive_refresh_fails_still_shows_the_stored_limits(self):
         # PR #3 review 4: after a restart the limit cards said "No limit data yet" despite a stored reading.
@@ -368,6 +392,7 @@ class RefreshWorkerTest(unittest.TestCase):
         # No token refresh has succeeded since the start, so the token cards show no data, as before.
         self.assertIsNone(result.refreshed_at)
         self.assertEqual(result.by_project, [])
+        self.assertEqual(result.by_slice[1], [])
 
     def test_an_incomplete_copy_is_reported_and_what_was_copied_is_still_read(self):
         # PR #3 review 4: a refresh after an incomplete copy looked whole, so totals fell behind with no warning.
@@ -866,6 +891,23 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIn("sess-1.jsonl", text)  # the format problem names its file
         self.assertNotIn(SECRET, text)
         self.assertNotIn(SECRET, repr(self.results))
+
+
+class WeekEndTest(unittest.TestCase):
+    def test_the_current_window_ends_at_the_weekly_reset_after_now_or_at_now(self):
+        # AID-022: a passed reset, still shown by D-026, is moved on by whole weeks; no weekly reading means now.
+        now = datetime(2026, 12, 15, 12, tzinfo=UTC)
+        hour = timedelta(hours=1)
+        cases = {
+            now + hour: now + hour,
+            now: now + WEEK,  # a reset at now has passed
+            now - hour: now - hour + WEEK,
+            now - 3 * WEEK - hour: now - hour + WEEK,
+        }
+        for resets_at, end in cases.items():
+            with self.subTest(resets_at=resets_at):
+                self.assertEqual(worker_module._week_end(LimitReading(WRITTEN, 31.0, resets_at), now), end)
+        self.assertEqual(worker_module._week_end(None, now), now)
 
 
 class DataFolderTest(unittest.TestCase):

@@ -4,7 +4,7 @@ Token rows can be rebuilt from the archive, but limit history cannot, so tables 
 only ever created if missing, never dropped.
 """
 
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS archived_file (
 ALTER TABLE archived_file ADD COLUMN IF NOT EXISTS digest VARCHAR;
 """
 
-# Headline total (D-032): every count, so per-project and per-day totals add up to it.
+# Headline total (D-032): every count, so per-project and per-slice totals add up to it.
 # It adds the per-category sums, which DuckDB keeps as HUGEINT, so large counts cannot overflow.
 SUMS = """
     coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0),
@@ -119,10 +119,17 @@ def token_totals(con: duckdb.DuckDBPyConnection) -> tuple[int, int, int, int, in
     return con.execute(f"SELECT {SUMS} FROM token_usage").fetchone()
 
 
-def tokens_by_day(con: duckdb.DuckDBPyConnection) -> list[tuple[date, int, int, int, int, int]]:
-    """Per local calendar day: day, then the same five sums as token_totals."""
+def tokens_by_slice(
+    con: duckdb.DuckDBPyConnection, anchor: datetime
+) -> list[tuple[int, str, str, str, str, str | None, int]]:
+    """Headline totals (D-032) per 24-hour slice counted from anchor (slice 0 starts at it, slice -1 ends at it),
+    model, effort, harness, and project with its cwd if known (AID-022). Ordered by slice, then the rest."""
+    # Microseconds stay exact as doubles for any real date, and floor keeps slices before the anchor negative.
     return con.execute(
-        f"SELECT CAST(timestamp AS DATE) AS day, {SUMS} FROM token_usage GROUP BY day ORDER BY day"
+        "SELECT floor((epoch_us(t.timestamp) - epoch_us(?::TIMESTAMPTZ)) / 86400e6)::BIGINT,"
+        f" t.model, t.effort, t.harness, t.project, p.cwd, sum({_total('t')})"
+        " FROM token_usage t LEFT JOIN project p ON p.project = t.project GROUP BY ALL ORDER BY ALL",
+        [anchor],
     ).fetchall()
 
 
