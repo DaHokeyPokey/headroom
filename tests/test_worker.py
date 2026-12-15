@@ -635,10 +635,11 @@ class RefreshWorkerTest(unittest.TestCase):
     def test_no_pi_sessions_folder_means_no_pi_copy_and_no_warning(self):
         # AID-018: Pi is not installed, so there is nothing to copy and nothing to warn about every minute.
         self.write_session(assistant())
+        self.worker.run_cycle()  # the first refresh warns that it builds the token rows
 
         with (
             mock.patch.object(worker_module, "archive_sessions", wraps=worker_module.archive_sessions) as copy,
-            self.assertNoLogs(archive_module.log, "WARNING"),
+            self.assertNoLogs("headroom", "WARNING"),
         ):
             self.worker.run_cycle()
 
@@ -646,14 +647,14 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual((self.results[-1].copy_failures, self.results[-1].totals[-1]), (0, 100))
 
     def test_a_broken_link_for_the_pi_sessions_folder_is_refused(self):
-        # AID-018: a link whose target is gone still exists, so the copier's link check refuses and counts it.
+        # AID-018: a link whose target is gone still exists, so the link check refuses and counts it.
         gone = self.root / "gone"
         gone.mkdir()
         self.pi_source.parent.mkdir(parents=True)
         make_dir_link(gone, self.pi_source)
         gone.rmdir()
 
-        with self.assertLogs(archive_module.log, "WARNING"):
+        with self.assertLogs("headroom", "WARNING"):
             self.worker.run_cycle()
 
         self.assert_nothing_from_pi(1)
@@ -698,20 +699,66 @@ class RefreshWorkerTest(unittest.TestCase):
         self.pi_source.parent.parent.mkdir()
         make_dir_link(elsewhere, self.pi_source.parent)
 
-        with self.assertLogs(archive_module.log, "WARNING") as logs:
+        with self.assertLogs("headroom", "WARNING") as logs:
             self.worker.run_cycle()
 
         self.assert_nothing_from_pi(1)
-        self.assertIn("WARNING:headroom.archive:Archive skipped: agent is a link", logs.output)
+        self.assertIn("WARNING:headroom.worker:Archive skipped: agent is a link", logs.output)
 
     def test_a_linked_pi_sessions_folder_is_refused(self):
         self.pi_source.parent.mkdir(parents=True)
         make_dir_link(self.pi_elsewhere(self.root / "elsewhere"), self.pi_source)
 
-        with self.assertLogs(archive_module.log, "WARNING"):
+        with self.assertLogs("headroom", "WARNING"):
             self.worker.run_cycle()
 
         self.assert_nothing_from_pi(1)
+
+    def assert_only_claude_code(self, copy_failures: int):
+        """Pi's sessions were neither copied nor read, and Claude Code's refresh went on as usual."""
+        [result] = self.results
+        self.assertEqual((result.copy_failures, result.archive_error, result.totals[-1]), (copy_failures, None, 100))
+        self.assertEqual(list(self.archive.rglob("*.jsonl")), [self.archive / PROJECT / "sess-1.jsonl"])
+
+    def test_a_linked_pi_folder_is_refused(self):
+        # PR #13 review 1 (R1): archive_sessions checks sessions and agent, so a linked ~/.pi above them went unseen.
+        self.write_session(assistant())
+        elsewhere = self.pi_elsewhere(self.root / "elsewhere" / "agent" / "sessions").parents[1]
+        make_dir_link(elsewhere, self.pi_source.parents[1])
+
+        with self.assertLogs("headroom", "WARNING") as logs:
+            self.worker.run_cycle()
+
+        self.assert_only_claude_code(1)
+        self.assertIn("WARNING:headroom.worker:Archive skipped: .pi is a link", logs.output)
+
+    def assert_denied_lookup_is_counted(self, denied: Path):
+        # PR #13 review 1 (R2): os.path.lexists answers False on any error, so a denied lookup passed as "no Pi".
+        self.write_session(assistant())
+        self.write_pi(pi_header(), pi_message())
+        real = Path.lstat
+
+        def lstat(path):
+            if path == denied:
+                raise PermissionError(13, "made-up inspection failure", str(path))
+            return real(path)
+
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=lstat):
+            with self.assertLogs("headroom", "WARNING") as logs:
+                self.worker.run_cycle()
+
+        self.assert_only_claude_code(1)
+        self.assertIn(f"WARNING:headroom.worker:Could not inspect {denied.name}: PermissionError", logs.output)
+        self.assertNotIn(str(self.root), "\n".join(logs.output))  # folder names only, never a path
+
+    def test_a_pi_folder_that_cannot_be_inspected_is_counted(self):
+        self.assert_denied_lookup_is_counted(self.pi_source.parents[1])
+
+    def test_a_pi_agent_folder_that_cannot_be_inspected_is_counted(self):
+        self.assert_denied_lookup_is_counted(self.pi_source.parent)
+
+    def test_a_pi_sessions_folder_that_cannot_be_inspected_is_counted(self):
+        self.assert_denied_lookup_is_counted(self.pi_source)
 
     def test_a_linked_pi_archive_folder_is_refused(self):
         self.write_pi(pi_header(), pi_message())

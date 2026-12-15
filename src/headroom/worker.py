@@ -148,9 +148,18 @@ class RefreshWorker(QObject):
 
     def _archive_pi(self) -> int:
         """Copy Pi's sessions into archive/pi, as archive_sessions. Returns the failures."""
-        # Pi is not installed (AID-018). A broken link still exists, so archive_sessions refuses and counts it.
-        if not os.path.lexists(self._pi_source):
-            return 0
+        # ~/.pi, then agent, then sessions, so nothing below a link or a failed lookup is looked at (PR #13 review 1).
+        # Only a missing folder means Pi is not installed (AID-018); a broken link is there, so it is refused.
+        for folder in (self._pi_source.parent.parent, self._pi_source.parent, self._pi_source):
+            try:
+                if is_link_entry(folder.lstat()):
+                    log.warning("Archive skipped: %s is a link", folder.name)
+                    return 1
+            except FileNotFoundError:
+                return 0
+            except OSError as exc:
+                log.warning("Could not inspect %s: %s", folder.name, type(exc).__name__)
+                return 1
         # archive_sessions checks only archive/pi and archive above its target, so the app folder is checked here
         # (AID-017).
         if is_link(self._archive.parent):
