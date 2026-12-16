@@ -832,19 +832,31 @@ class RefreshWorkerTest(unittest.TestCase):
     def settings(self) -> Path:
         return self.root / "app" / "settings.json"  # beside the database, in the made-up app folder
 
-    def choice_after_restart(self) -> list[str]:
-        """The close choice a new worker on the same app folder sends when it starts (AID-048)."""
-        again = RefreshWorker(
+    def restarted(self) -> RefreshWorker:
+        """A new worker on the same app folder."""
+        return RefreshWorker(
             self.source, self.pi_source, self.archive, self.root / "app" / "usage.duckdb", self.status_path,
             self.codex_path,
         )
-        choices = []
-        again.close_choice_loaded.connect(choices.append)
+
+    def loaded_after_restart(self, signal: str) -> list:
+        """What a new worker on the same app folder sends on this signal when it starts (AID-048, AID-063)."""
+        again = self.restarted()
+        loaded = []
+        getattr(again, signal).connect(loaded.append)
         try:
             again.start()
         finally:
             again.stop()
-        return choices
+        return loaded
+
+    def choice_after_restart(self) -> list[str]:
+        """The close choice a new worker on the same app folder sends when it starts (AID-048)."""
+        return self.loaded_after_restart("close_choice_loaded")
+
+    def tracked_after_restart(self) -> list:
+        """The tracked projects a new worker on the same app folder sends when it starts (AID-063)."""
+        return self.loaded_after_restart("tracked_projects_loaded")
 
     def test_with_no_saved_close_choice_the_start_sends_unanswered(self):
         self.assertEqual(self.choice_after_restart(), [""])
@@ -960,13 +972,13 @@ class RefreshWorkerTest(unittest.TestCase):
         self.worker.moveToThread(thread)
         thread.started.connect(self.worker.start)
         save_threads = []
-        real_save = worker_module._save_close_choice
+        real_save = worker_module._save_settings
 
         def save(*args):
             save_threads.append(threading.get_ident())
             return real_save(*args)
 
-        with mock.patch.object(worker_module, "_save_close_choice", side_effect=save):
+        with mock.patch.object(worker_module, "_save_settings", side_effect=save):
             thread.start()
             window.chosen.emit("quit")  # queued behind the first refresh
             stop_worker(self.worker, thread)
@@ -975,6 +987,128 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(len(save_threads), 1)
         self.assertNotEqual(save_threads[0], threading.get_ident())
         self.assertEqual(self.choice_after_restart(), ["quit"])
+
+    def test_with_no_saved_tracked_projects_nothing_is_tracked_without_a_warning(self):
+        # D-086: every project starts untracked, also for a settings.json saved before tracking, with the close
+        # choice only. Neither is a problem, so loading neither warns (the first refresh's own warnings aside).
+        with self.assertNoLogs(worker_module.log, "WARNING"):
+            worker_module._load_settings(self.settings)
+        self.assertEqual(self.tracked_after_restart(), [[]])
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text('{"on_close": "hide"}', encoding="utf-8")
+
+        with self.assertNoLogs(worker_module.log, "WARNING"):
+            worker_module._load_settings(self.settings)
+        self.assertEqual(self.tracked_after_restart(), [[]])
+        self.assertEqual(self.choice_after_restart(), ["hide"])
+
+    def test_the_tracked_projects_are_saved_and_sent_on_the_next_start(self):
+        self.settings.parent.mkdir(parents=True)
+        for keys in (["d:\\made\\up", "d:\\other"], []):
+            with self.subTest(keys=keys):
+                self.worker.save_tracked_projects(keys)
+
+                self.assertEqual(self.tracked_after_restart(), [keys])
+
+        self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
+
+    def test_saving_the_tracked_projects_keeps_the_close_choice_and_saving_the_close_choice_keeps_them(self):
+        # AID-063: both live in settings.json, and each save writes the whole file.
+        self.settings.parent.mkdir(parents=True)
+        self.worker.save_close_choice("hide")
+        self.worker.save_tracked_projects(["d:\\made\\up"])
+        self.assertEqual(self.choice_after_restart(), ["hide"])
+        self.worker.save_close_choice("quit")
+        self.assertEqual(self.tracked_after_restart(), [["d:\\made\\up"]])
+        self.assertEqual(
+            json.loads(self.settings.read_text(encoding="utf-8")),
+            {"on_close": "quit", "tracked_projects": ["d:\\made\\up"]},
+        )
+
+        # A worker keeps what it loaded at its start, so a save after a restart keeps the other setting too.
+        for save, (choice, tracked) in (
+            (lambda worker: worker.save_tracked_projects(["d:\\other"]), ("quit", ["d:\\other"])),
+            (lambda worker: worker.save_close_choice("hide"), ("hide", ["d:\\other"])),
+        ):
+            again = self.restarted()
+            try:
+                again.start()
+                save(again)
+            finally:
+                again.stop()
+            self.assertEqual(self.choice_after_restart(), [choice])
+            self.assertEqual(self.tracked_after_restart(), [tracked])
+
+    def test_a_broken_settings_file_or_tracked_value_tracks_nothing_and_warns_without_its_text(self):
+        self.settings.parent.mkdir(parents=True)
+        texts = (
+            f"{SECRET} is not JSON", f'["{SECRET}"]', f'{{"tracked_projects": "{SECRET}"}}',
+            f'{{"tracked_projects": {{"{SECRET}": 1}}}}', '{"tracked_projects": ["d:\\\\made\\\\up", 7]}',
+            "[" * 100_000 + "]" * 100_000, "\udcff",  # the last is not UTF-8 once written with surrogateescape
+        )
+        for text in texts:
+            with self.subTest(text=text[:40]):
+                self.settings.write_text(text, encoding="utf-8", errors="surrogateescape")
+
+                with self.assertLogs(worker_module.log, "WARNING") as logs:
+                    self.assertEqual(self.tracked_after_restart(), [[]])
+
+                self.assertTrue(any("tracked" in line for line in logs.output))
+                self.assertNotIn(SECRET, "\n".join(logs.output))
+                self.assertNotIn("[[", "\n".join(logs.output))
+        # Each setting is checked on its own: a bad tracked value leaves a good close choice.
+        self.settings.write_text('{"on_close": "hide", "tracked_projects": "d:\\\\made\\\\up"}', encoding="utf-8")
+        self.assertEqual(self.choice_after_restart(), ["hide"])
+        self.settings.unlink()
+        self.settings.mkdir()  # there, but not a file that can be read
+        with self.assertLogs(worker_module.log, "WARNING"):
+            self.assertEqual(self.tracked_after_restart(), [[]])
+
+    def test_a_failed_tracked_projects_save_keeps_the_last_saved_ones(self):
+        self.settings.parent.mkdir(parents=True)
+        self.worker.save_tracked_projects(["d:\\made\\up"])
+
+        with (
+            mock.patch.object(worker_module.os, "replace", side_effect=PermissionError("settings.json is in use")),
+            self.assertLogs(worker_module.log, "WARNING") as logs,
+        ):
+            self.worker.save_tracked_projects([])
+
+        self.assertEqual(logs.output, ["WARNING:headroom.worker:The tracked projects were not saved: PermissionError"])
+        self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
+        self.assertEqual(self.tracked_after_restart(), [["d:\\made\\up"]])
+
+    def test_the_tracked_projects_are_loaded_and_saved_on_the_worker_thread(self):
+        # AID-063, as AID-048: settings.json is read and written on the worker's thread only.
+        class Window(QObject):
+            chosen = Signal(object)
+
+        self.settings.parent.mkdir(parents=True)
+        window = Window()
+        window.chosen.connect(self.worker.save_tracked_projects)
+        thread = QThread()
+        self.worker.moveToThread(thread)
+        thread.started.connect(self.worker.start)
+        threads = {"load": [], "save": []}
+        real = {"load": worker_module._load_settings, "save": worker_module._save_settings}
+
+        def spy(name):
+            def call(*args):
+                threads[name].append(threading.get_ident())
+                return real[name](*args)
+            return call
+
+        with (
+            mock.patch.object(worker_module, "_load_settings", side_effect=spy("load")),
+            mock.patch.object(worker_module, "_save_settings", side_effect=spy("save")),
+        ):
+            thread.start()
+            window.chosen.emit(["d:\\made\\up"])  # queued behind the start and its first refresh
+            stop_worker(self.worker, thread)
+
+        self.assertEqual([len(threads["load"]), len(threads["save"])], [1, 1])
+        self.assertNotIn(threading.get_ident(), threads["load"] + threads["save"])
+        self.assertEqual(self.tracked_after_restart(), [["d:\\made\\up"]])
 
     def write_two_sessions(self):
         self.write_session(assistant("msg_1", "req_1"))

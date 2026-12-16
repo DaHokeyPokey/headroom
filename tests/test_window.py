@@ -38,6 +38,7 @@ from headroom.window import (
     NO_LIMITS,
     NO_MATCH,
     NO_TOKENS,
+    NO_TRACKED,
     NO_WEEK_TOKENS,
     FiveHourAlerts,
     ask_close_choice,
@@ -126,8 +127,8 @@ REFRESH = Refresh(
         day_row(14, counts=(600_000, 0, 0, 0)),
         day_row(14, effort="high", harness="pi", project="D--other", cwd=None, counts=(5, 0, 0, 0)),
     ],
-    by_project=[
-        ("D--made-up", "D:\\made\\up", 1_000_000, 0, 0, 0, 1_000_000),
+    by_project=[  # they add up to totals, as the store's do
+        ("D--made-up", "D:\\made\\up", 1_199_995, 384_000, 2_200_000, 18_600_000, 22_383_995),
         ("D--other", None, 5, 0, 0, 0, 5),
     ],
     limits={"five_hour": None, "seven_day": None},
@@ -138,12 +139,21 @@ REFRESH = Refresh(
 )
 
 
+# Every project key these tests use. Nothing is tracked at first (D-086), so most tests track them all.
+TEST_PROJECTS = ["D--made-up", "D--other", "D--a", "D--b", "D--c", "D--zero"]
+
+
 def cells(item: QTreeWidgetItem) -> tuple[str, ...]:
     return tuple(item.text(column) for column in range(item.columnCount()))
 
 
 def children(item: QTreeWidgetItem) -> list[QTreeWidgetItem]:
     return [item.child(index) for index in range(item.childCount())]
+
+
+def dialog_titled(window: QWidget, title: str) -> QDialog:
+    """The window's own dialog with this title: Settings or Choose projects."""
+    return next(dialog for dialog in window.findChildren(QDialog) if dialog.windowTitle() == title)
 
 
 def reading(
@@ -318,6 +328,7 @@ class MainWindowTest(unittest.TestCase):
     def setUp(self):
         self.window = build_main_window()
         self.addCleanup(self.window.deleteLater)
+        self.window.show_tracked_projects(TEST_PROJECTS)
 
     def texts(self) -> set[str]:
         return {label.text() for label in self.window.findChildren(QLabel) if label.text()}
@@ -348,6 +359,7 @@ class MainWindowTest(unittest.TestCase):
             screen.return_value.availableGeometry.return_value = QRect(0, 0, 1920, available_height)
             window = build_main_window()
         self.addCleanup(window.deleteLater)
+        window.show_tracked_projects(TEST_PROJECTS)  # so Tokens and Projects are at their fullest
         return window
 
     def home_on_screen(self, window):
@@ -608,7 +620,8 @@ class MainWindowTest(unittest.TestCase):
             self.assertIn(f"QProgressBar#{name}::chunk", style)
 
     def tree(self) -> QTreeWidget:
-        return self.window.findChild(QTreeWidget)
+        """The Projects page's table, not Choose projects' list."""
+        return next(tree for tree in self.window.findChildren(QTreeWidget) if tree.accessibleName() == "Projects")
 
     def filters(self) -> list[QComboBox]:
         boxes = {box.accessibleName(): box for box in self.window.findChildren(QComboBox)}
@@ -910,6 +923,7 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertIs(press(Qt.Key.Key_Tab), effort)
         self.assertIs(press(Qt.Key.Key_Tab), harness)
+        self.assertEqual(press(Qt.Key.Key_Tab).accessibleName(), "Choose projects")  # issue #28
         self.assertIs(press(Qt.Key.Key_Tab), tree)
         project = tree.topLevelItem(1)  # D:\made\up
         for key in (Qt.Key.Key_Down, Qt.Key.Key_Right, Qt.Key.Key_Down, Qt.Key.Key_Down):
@@ -1195,6 +1209,205 @@ class MainWindowTest(unittest.TestCase):
         self.assertFalse(banner.isVisibleTo(self.window))
 
 
+@unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
+class TrackedProjectsTest(unittest.TestCase):
+    """Issue #28 (D-086, AID-063): Tokens and Projects count only the projects the owner tracks, chosen in Choose
+    projects. Here the tracked set only reaches a signal; the worker's tests save it, in temporary folders only."""
+
+    def setUp(self):
+        self.window = build_main_window()
+        self.addCleanup(self.window.deleteLater)
+        self.saved = []
+        self.window.tracked_projects_chosen.connect(self.saved.append)
+
+    def page_texts(self, index: int) -> list[str]:
+        """The shown label texts on a page: 1 is Tokens, 2 is Projects."""
+        page = self.window.findChild(QTabWidget).widget(index)
+        return [label.text() for label in page.findChildren(QLabel) if label.isVisibleTo(page) and label.text()]
+
+    def token_total(self) -> str:
+        card = next(frame for frame in self.window.findChildren(QFrame) if frame.accessibleName() == "Token totals")
+        return card.findChild(QLabel, "bigValue").text()
+
+    def shown(self) -> list[tuple[str, str]]:
+        """Each project row's label and total on the Projects page; none when the table is hidden."""
+        tree = next(tree for tree in self.window.findChildren(QTreeWidget) if tree.accessibleName() == "Projects")
+        if tree.isHidden():
+            return []
+        return [(tree.topLevelItem(i).text(0), tree.topLevelItem(i).text(5)) for i in range(tree.topLevelItemCount())]
+
+    def lines(self) -> list[str]:
+        return [series.name() for series in self.window.findChild(QChartView).chart().series()]
+
+    def choose_button(self) -> QPushButton:
+        return next(button for button in self.window.findChildren(QPushButton) if button.text() == "Choose projects")
+
+    def picker(self) -> tuple[QDialog, QTreeWidget]:
+        """Open Choose projects. Returns it and its list."""
+        self.choose_button().click()
+        dialog = dialog_titled(self.window, "Choose projects")
+        self.addCleanup(dialog.hide)
+        return dialog, dialog.findChild(QTreeWidget)
+
+    def listed(self, projects: QTreeWidget) -> list[tuple[str, str, bool]]:
+        """Each listed project's folder, last-used day, and whether it is ticked, top to bottom."""
+        items = [projects.topLevelItem(index) for index in range(projects.topLevelItemCount())]
+        return [(item.text(0), item.text(1), item.checkState(0) == Qt.CheckState.Checked) for item in items]
+
+    def tick(self, projects: QTreeWidget, label: str, ticked: bool = True) -> None:
+        item = next(projects.topLevelItem(i) for i in range(projects.topLevelItemCount())
+                    if projects.topLevelItem(i).text(0) == label)
+        item.setCheckState(0, Qt.CheckState.Checked if ticked else Qt.CheckState.Unchecked)
+
+    def test_with_nothing_saved_no_project_is_tracked_and_tokens_and_projects_say_so(self):
+        self.assertEqual(NO_TRACKED, "No projects tracked yet. Choose them with Choose projects on the Projects page.")
+        for saved in (None, []):  # before the worker's load arrives, and a load with nothing saved
+            with self.subTest(saved=saved):
+                if saved is not None:
+                    self.window.show_tracked_projects(saved)
+                self.window.show_refresh(REFRESH)
+
+                tokens = self.page_texts(1)
+                self.assertEqual(tokens.count(NO_TRACKED), 2)  # on the total card and on the graph
+                self.assertEqual(self.token_total(), "\u2014")
+                self.assertEqual(self.lines(), [])
+                self.assertIn(NO_TRACKED, self.page_texts(2))
+                self.assertEqual(self.shown(), [])
+                self.assertIn(NOT_FOUND, {label.text() for label in self.window.findChildren(QLabel)})  # limit cards
+                self.assertEqual(self.saved, [])
+
+    def test_before_any_token_data_the_pages_say_there_is_none_rather_than_to_choose(self):
+        # With no project to choose, the tracking note would point at an empty list.
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, []), by_day=[], by_project=[]))
+
+        self.assertNotIn(NO_TRACKED, self.page_texts(1) + self.page_texts(2))
+        self.assertIn(NO_TOKENS, self.page_texts(1))
+        self.assertIn(NO_TOKENS, self.page_texts(2))
+
+    def test_ticking_a_project_shows_it_and_adds_its_tokens_and_unticking_removes_them(self):
+        self.window.show_refresh(REFRESH)
+        _, projects = self.picker()
+
+        self.tick(projects, "D--other")
+
+        self.assertEqual(self.shown(), [("D--other", "5")])
+        self.assertEqual(self.token_total(), "5")
+        self.assertEqual(self.lines(), ["claude-opus-5-5 \u00b7 high"])  # D--other's only tokens in the week
+        self.assertNotIn(NO_TRACKED, self.page_texts(1) + self.page_texts(2))
+        self.assertEqual(self.saved, [["D--other"]])
+
+        self.tick(projects, "D:\\made\\up")
+
+        self.assertEqual(self.shown(), [("D:\\made\\up", "1,000,000"), ("D--other", "5")])
+        self.assertEqual(self.token_total(), "22.4M")
+        self.assertEqual(len(self.lines()), 3)
+        self.assertEqual(self.saved[-1], ["D--made-up", "D--other"])
+
+        self.tick(projects, "D--other", False)
+
+        self.assertEqual(self.shown(), [("D:\\made\\up", "1,000,000")])
+        self.assertNotIn("claude-opus-5-5 \u00b7 high", self.lines())
+        self.assertEqual(self.saved[-1], ["D--made-up"])
+
+        self.tick(projects, "D:\\made\\up", False)
+
+        self.assertEqual(self.shown(), [])
+        self.assertEqual(self.page_texts(1).count(NO_TRACKED), 2)
+        self.assertEqual(self.saved[-1], [])
+
+    def test_the_saved_projects_are_ticked_and_shown_without_saving_them_again(self):
+        self.window.show_tracked_projects(["D--other", "D--gone"])  # D--gone: a key no project has now
+        self.window.show_refresh(REFRESH)
+        _, projects = self.picker()
+
+        self.assertEqual(self.shown(), [("D--other", "5")])
+        self.assertEqual([ticked for *_, ticked in self.listed(projects)], [False, True])
+        self.assertEqual(self.saved, [])
+
+        self.tick(projects, "D:\\made\\up")
+
+        self.assertEqual(self.saved, [["D--gone", "D--made-up", "D--other"]])  # a key not seen now stays tracked
+
+    def test_a_tracked_key_that_no_project_has_now_still_says_to_choose(self):
+        self.window.show_tracked_projects(["D--gone"])
+        self.window.show_refresh(REFRESH)
+
+        self.assertEqual(self.page_texts(1).count(NO_TRACKED), 2)
+        self.assertIn(NO_TRACKED, self.page_texts(2))
+
+    def test_the_picker_lists_every_project_with_its_folder_and_last_used_day_newest_first(self):
+        refresh = REFRESH._replace(
+            by_day=[
+                day_row(15, model="gpt-made-up"),
+                day_row(12, project="D--old", cwd=None),
+                day_row(14, project="D--old", cwd=None),
+                day_row(13, project="D--mid", cwd="D:\\mid"),
+                day_row(11),
+                day_row(14, project="D--also", cwd=None),  # the same day as D--old: by key
+            ],
+            by_project=[
+                ("D--made-up", "D:\\made\\up", 20, 0, 0, 0, 20),
+                ("D--old", None, 10, 0, 0, 0, 10),
+                ("D--mid", "D:\\mid", 10, 0, 0, 0, 10),
+                ("D--also", None, 10, 0, 0, 0, 10),
+                ("D--undated", None, 0, 0, 0, 0, 0),  # no day the day rows can hold
+            ],
+        )
+        self.window.show_tracked_projects(["D--mid"])
+        self.window.show_refresh(refresh)
+
+        dialog, projects = self.picker()
+
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(projects.accessibleName(), "Choose projects")
+        self.assertEqual([projects.headerItem().text(column) for column in range(2)], ["Project", "Last used"])
+        self.assertEqual(
+            self.listed(projects),
+            [
+                ("D:\\made\\up", "2026-12-15", False),
+                ("D--also", "2026-12-14", False),
+                ("D--old", "2026-12-14", False),
+                ("D:\\mid", "2026-12-13", True),
+                ("D--undated", "", False),
+            ],
+        )
+
+        # A refresh while it is open lists a new project, and keeps the row the keys are on.
+        projects.setCurrentItem(projects.topLevelItem(3))
+        self.window.show_refresh(refresh._replace(by_project=[*refresh.by_project, ("D--new", None, 1, 0, 0, 0, 1)]))
+
+        self.assertEqual(self.listed(projects)[-2:], [("D--new", "", False), ("D--undated", "", False)])
+        self.assertEqual(projects.currentItem().text(0), "D:\\mid")
+        self.assertEqual(self.saved, [])  # listing saves nothing
+
+    def test_the_keyboard_opens_the_picker_and_ticks_a_project(self):
+        self.window.show_refresh(REFRESH)
+        self.window.show()
+        self.addCleanup(self.window.close)
+        self.window.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(self.window))
+        tabs = self.window.findChild(QTabWidget)
+        tabs.setCurrentIndex(2)
+        button = self.choose_button()
+        self.assertTrue(button.focusPolicy() & Qt.FocusPolicy.TabFocus)
+        button.setFocus(Qt.FocusReason.TabFocusReason)
+
+        QTest.keyClick(button, Qt.Key.Key_Space)
+        dialog = dialog_titled(self.window, "Choose projects")
+        self.addCleanup(dialog.hide)
+        self.assertTrue(QTest.qWaitForWindowActive(dialog))
+        APP.processEvents()  # the activation, which focuses the list, is queued
+        projects = dialog.findChild(QTreeWidget)
+        self.assertIs(APP.focusWidget(), projects)
+        for key in (Qt.Key.Key_Home, Qt.Key.Key_Down, Qt.Key.Key_Space):  # to the second project, and tick it
+            QTest.keyClick(APP.focusWidget(), key)
+
+        self.assertEqual(self.saved, [["D--other"]])
+        self.assertEqual(self.shown(), [("D--other", "5")])
+        QTest.keyClick(APP.focusWidget(), Qt.Key.Key_Escape)
+        self.assertFalse(dialog.isVisible())
+
+
 FIVE_RESET = local(2026, 11, 13, 16, 55)
 BEFORE_RESET = FIVE_RESET - timedelta(hours=2, minutes=15)
 
@@ -1290,7 +1503,7 @@ class TrayTest(unittest.TestCase):
 
     def settings(self) -> tuple[QDialog, QComboBox]:
         self.menu_action("Settings").trigger()
-        dialog = self.window.findChild(QDialog)
+        dialog = dialog_titled(self.window, "Headroom settings")
         return dialog, dialog.findChild(QComboBox)
 
     def test_the_tray_has_the_app_icon_and_a_menu(self):

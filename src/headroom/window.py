@@ -36,6 +36,7 @@ from headroom.worker import CLOSE_CHOICES, Refresh
 log = logging.getLogger(__name__)
 
 NO_TOKENS = "No token data yet"
+NO_TRACKED = "No projects tracked yet. Choose them with Choose projects on the Projects page."  # D-086, AID-063
 NO_MATCH = "No tokens match these filters"
 NO_LIMITS = "No limit data yet — send a message in Claude Code"
 NO_CODEX_LIMITS = "No limit data yet — use a Codex model in Pi"
@@ -219,6 +220,22 @@ def project_days(rows: list, chosen: tuple[str | None, str | None, str | None]) 
     return sorted(shown, key=lambda project: (-project[2][4], project[0]))
 
 
+def nothing_tracked(refresh: Refresh | None, tracked: set[str]) -> bool:
+    """True when there are projects but the owner tracks none of them, so Tokens and Projects say how to choose some
+    (D-086, AID-063). With no project at all, they say there is no token data instead."""
+    return bool(refresh and refresh.by_project) and not any(row[0] in tracked for row in refresh.by_project)
+
+
+def project_choices(by_project: list, by_day: list) -> list[tuple[str, str | None, date | None]]:
+    """Every project seen, for Choose projects: its key, its cwd if known, and its last-used local day, the latest of
+    its store.tokens_by_day days (None without one). Newest first, then by key (AID-063)."""
+    last: dict[str, date] = {}
+    for day, _, _, _, folder, *_ in by_day:
+        last[folder] = max(day, last.get(folder, day))
+    choices = sorted((folder, cwd, last.get(folder)) for folder, cwd, *_ in by_project)
+    return sorted(choices, key=lambda choice: choice[2] or date.min, reverse=True)  # stable, so keys stay in order
+
+
 def oldest_week(rows: list) -> int:
     """How many weeks before the current window the earliest token is; 0 without tokens. A row of zero counts is
     stored but holds no token (PR #15 review 1)."""
@@ -300,7 +317,8 @@ def limit_card(agent: str, title: str, window: str) -> tuple[QFrame, Show]:
     return card, show
 
 
-def token_card() -> tuple[QFrame, Show]:
+def token_card(tracked: set[str]) -> tuple[QFrame, Show]:
+    """The tracked projects' all-time totals, from their store.tokens_by_project rows (AID-063)."""
     card, layout = new_card("Token totals")
     total, empty = QLabel(objectName="bigValue"), QLabel(objectName="muted")
     layout.addWidget(total)
@@ -309,11 +327,12 @@ def token_card() -> tuple[QFrame, Show]:
     updated = add_updated(layout)
 
     def show(refresh: Refresh | None, now: datetime) -> None:
-        has_rows = bool(refresh and refresh.by_project)
-        total.setText(compact(refresh.totals[4]) if has_rows else "—")
-        set_text(empty, "" if has_rows else NO_TOKENS)
+        projects = [row[2:] for row in refresh.by_project if row[0] in tracked] if refresh else []
+        sums = [sum(column) for column in zip(*projects)]
+        total.setText(compact(sums[4]) if projects else "—")
+        set_text(empty, "" if projects else NO_TRACKED if nothing_tracked(refresh, tracked) else NO_TOKENS)
         for (_, value), (_, index) in zip(rows, TOKEN_ROWS):
-            value.setText(compact(refresh.totals[index]) if has_rows else "—")
+            value.setText(compact(sums[index]) if projects else "—")
         set_text(updated, stamp(refresh.refreshed_at) if refresh and refresh.refreshed_at else "")
 
     return card, show
@@ -439,9 +458,9 @@ def home_page() -> tuple[QWidget, list[Show]]:
     return scroll, shows
 
 
-def week_card() -> tuple[QFrame, Show]:
-    """A line graph of one weekly limit window's tokens per day, one line per group (D-069). The rows come with each
-    refresh, so choosing a grouping or another week only redraws (AID-022, AID-024)."""
+def week_card(tracked: set[str]) -> tuple[QFrame, Show]:
+    """A line graph of one weekly limit window's tracked tokens per day, one line per group (D-069, AID-063). The rows
+    come with each refresh, so choosing a grouping or another week only redraws (AID-022, AID-024)."""
     card, layout = new_card("Tokens per day")
     # Tab focus only, so a click shows no focus outline, as on the tab bar.
     group = QComboBox(accessibleName="Group by", focusPolicy=Qt.FocusPolicy.TabFocus)
@@ -471,7 +490,8 @@ def week_card() -> tuple[QFrame, Show]:
     empty = QLabel(objectName="muted")
     layout.addWidget(view, 1)
     layout.addWidget(empty)
-    anchor, rows, weeks_back = None, [], 0  # the shown refresh's slices, and the week shown, as weeks back
+    anchor, rows, weeks_back = None, [], 0  # the shown refresh's tracked slices, and the week shown, as weeks back
+    note = NO_WEEK_TOKENS  # what an empty week says
 
     def draw() -> None:
         lines = week_lines(rows, weeks_back, group.currentText())
@@ -482,7 +502,7 @@ def week_card() -> tuple[QFrame, Show]:
         back.setEnabled(weeks_back < oldest_week(rows))
         forward.setEnabled(weeks_back > 0)
         view.setVisible(bool(lines))
-        set_text(empty, "" if lines else NO_WEEK_TOKENS)
+        set_text(empty, "" if lines else note)
         labels = []
         for day in range(7):
             label = day_label(start + DAY * day)
@@ -511,8 +531,10 @@ def week_card() -> tuple[QFrame, Show]:
         draw()
 
     def show(refresh: Refresh | None, now: datetime) -> None:
-        nonlocal anchor, rows
+        nonlocal anchor, rows, note
         anchor, rows = refresh.by_slice if refresh else (now, [])  # before a refresh, the week ends now
+        rows = [row for row in rows if row[4] in tracked]
+        note = NO_TRACKED if nothing_tracked(refresh, tracked) else NO_WEEK_TOKENS
         draw()
 
     back.clicked.connect(lambda: step(1))
@@ -521,18 +543,19 @@ def week_card() -> tuple[QFrame, Show]:
     return card, show
 
 
-def tokens_page() -> tuple[QWidget, list[Show]]:
+def tokens_page(tracked: set[str]) -> tuple[QWidget, list[Show]]:
     page, grid = new_page()
-    card, show_card = token_card()
-    graph, show_graph = week_card()
+    card, show_card = token_card(tracked)
+    graph, show_graph = week_card(tracked)
     grid.addWidget(card, 0, 0)
     grid.addWidget(graph, 1, 0, 1, 2)
     return page, [show_card, show_graph]
 
 
-def projects_page() -> tuple[QWidget, list[Show]]:
-    """A row per project that opens into a row per day, narrowed by the Model, Effort, and Harness filters. The rows
-    come with each refresh, so a filter change only redraws (AID-028, AID-030)."""
+def projects_page(tracked: set[str], choose: Callable[[], None]) -> tuple[QWidget, list[Show]]:
+    """A row per tracked project that opens into a row per day, narrowed by the Model, Effort, and Harness filters.
+    The rows come with each refresh, so a filter change only redraws (AID-028, AID-030). Choose projects calls choose
+    (D-086, AID-063)."""
     page, grid = new_page()
     # Tab focus only, as the graph's Group by list.
     filters = [QComboBox(accessibleName=name, focusPolicy=Qt.FocusPolicy.TabFocus) for name in FILTERS]
@@ -541,6 +564,9 @@ def projects_page() -> tuple[QWidget, list[Show]]:
         controls.addWidget(QLabel(name, objectName="muted"))
         controls.addWidget(box)
     controls.addStretch()
+    pick = QPushButton("Choose projects", accessibleName="Choose projects", focusPolicy=Qt.FocusPolicy.TabFocus)
+    pick.clicked.connect(choose)
+    controls.addWidget(pick)
     empty = QLabel(objectName="muted")
     top = QVBoxLayout()
     top.addLayout(controls)
@@ -548,19 +574,20 @@ def projects_page() -> tuple[QWidget, list[Show]]:
     tree = ProjectTree()
     grid.addLayout(top, 0, 0, 1, 2)
     grid.addWidget(tree, 1, 0, 1, 2)
-    rows = []  # the shown refresh's store.tokens_by_day rows
+    rows, note = [], NO_TOKENS  # the shown refresh's tracked store.tokens_by_day rows, and what none of them says
 
     def draw() -> None:
         chosen = tuple(box.currentData() for box in filters)
         projects = project_days(rows, chosen)
         filtered = any(value is not None for value in chosen)
-        set_text(empty, "" if projects else NO_MATCH if filtered else NO_TOKENS)
+        set_text(empty, "" if projects else NO_MATCH if filtered else note)
         tree.setVisible(bool(projects))
         fill_tree(tree, projects)
 
     def show(refresh: Refresh | None, now: datetime) -> None:
-        nonlocal rows
-        rows = refresh.by_day if refresh else []
+        nonlocal rows, note
+        rows = [row for row in refresh.by_day if row[4] in tracked] if refresh else []
+        note = NO_TRACKED if nothing_tracked(refresh, tracked) else NO_TOKENS
         for index, box in enumerate(filters):
             chosen = box.currentData()
             with QSignalBlocker(box):  # one redraw below, not one per change
@@ -581,6 +608,7 @@ class MainWindow(QMainWindow):
     """Puts each refresh on screen. Its slots are queued from the worker's signals, so they run on the UI thread."""
 
     close_choice_chosen = Signal(str)  # the owner's answer, queued to the worker, which saves it (AID-048)
+    tracked_projects_chosen = Signal(object)  # the tracked keys, sorted, queued to the worker to save (AID-063)
 
     def __init__(self, banner: QLabel, shows: list[Show]):
         super().__init__()
@@ -589,6 +617,9 @@ class MainWindow(QMainWindow):
         self._last: Refresh | None = None  # the last good refresh, drawn again when one fails
         self.tray: QSystemTrayIcon | None = None  # None with no system tray: closing quits (AID-049)
         self.close_choice = ""  # not answered until the worker's load arrives or the owner answers (AID-048)
+        # The tracked projects' keys, none until the worker's load arrives (D-086). The pages hold this set, so it is
+        # only ever changed in place.
+        self.tracked: set[str] = set()
         self._quitting = False
 
     # Pages, cards, and labels ignore clicks, so a click on any of them lands here.
@@ -631,6 +662,23 @@ class MainWindow(QMainWindow):
         """Use the owner's answer from now on, and have the worker save it."""
         self.close_choice = choice
         self.close_choice_chosen.emit(choice)
+
+    @Slot(object)
+    def show_tracked_projects(self, keys: list[str]) -> None:
+        """The worker's saved tracked projects. It sends them before its first refresh, so before any can be ticked."""
+        self.tracked.clear()
+        self.tracked.update(keys)
+        self._draw(self._last)
+
+    def set_tracked(self, key: str, tracked: bool) -> None:
+        """Track or untrack a project, redraw the pages at once, and have the worker save the set (AID-063). A key no
+        project has now stays tracked, in case it comes back."""
+        if tracked:
+            self.tracked.add(key)
+        else:
+            self.tracked.discard(key)
+        self._draw(self._last)
+        self.tracked_projects_chosen.emit(sorted(self.tracked))
 
     @Slot(object)
     def show_refresh(self, refresh: Refresh) -> None:
@@ -699,6 +747,51 @@ def settings_window(window: MainWindow) -> Callable[[], None]:
     return open_settings
 
 
+def project_picker(window: MainWindow) -> tuple[Callable[[], None], Show]:
+    """Builds the small Choose projects window: every project seen, with its folder and last-used day, newest first,
+    ticked when tracked. A tick applies at once (D-086, AID-063). Returns what opens it, and its Show, which relists
+    the projects when a refresh or the saved set changes them."""
+    dialog = QDialog(window, windowTitle="Choose projects")
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(20, 18, 20, 18)
+    layout.setSpacing(10)
+    layout.addWidget(QLabel("Tokens and Projects count only the ticked projects", objectName="cardTitle"))
+    projects = QTreeWidget(accessibleName="Choose projects", rootIsDecorated=False)
+    projects.setHeaderLabels(["Project", "Last used"])
+    projects.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    layout.addWidget(projects)
+    key = Qt.ItemDataRole.UserRole
+
+    def listed() -> list[tuple[str, str, str, bool]]:
+        items = (projects.topLevelItem(index) for index in range(projects.topLevelItemCount()))
+        return [(item.data(0, key), item.text(0), item.text(1), item.checkState(0) == Qt.CheckState.Checked)
+                for item in items]
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        choices = project_choices(refresh.by_project, refresh.by_day) if refresh else []
+        rows = [(folder, project_label(folder, cwd), day.isoformat() if day else "", folder in window.tracked)
+                for folder, cwd, day in choices]
+        # A tick redraws every page from its own itemChanged, and the list already shows it: clearing the list
+        # there would delete the item being ticked.
+        if rows == listed():
+            return
+        current = projects.currentItem()
+        current_key = current.data(0, key) if current is not None else None
+        with QSignalBlocker(projects):  # only the owner's ticks are tracked and saved
+            projects.clear()
+            for folder, label, day, ticked in rows:
+                item = QTreeWidgetItem(projects, [label, day])
+                item.setData(0, key, folder)
+                item.setCheckState(0, Qt.CheckState.Checked if ticked else Qt.CheckState.Unchecked)
+                if folder == current_key:
+                    projects.setCurrentItem(item)
+
+    projects.itemChanged.connect(
+        lambda item: window.set_tracked(item.data(0, key), item.checkState(0) == Qt.CheckState.Checked)
+    )
+    return lambda: bring_up(dialog), show
+
+
 def tray_menu(window: MainWindow) -> QMenu:
     menu = QMenu(window)
     menu.addAction("Show Headroom", lambda: bring_up(window))
@@ -744,23 +837,29 @@ def fit_to_screen(window: QWidget) -> None:
 
 
 def build_main_window() -> MainWindow:
-    tabs = QTabWidget(documentMode=True)
+    banner = QLabel(objectName="banner", wordWrap=True)
     shows = []
-    pages = (("Home", home_page), ("Tokens", tokens_page), ("Projects", projects_page))
+    window = MainWindow(banner, shows)
+    choose, show_choices = project_picker(window)
+    tabs = QTabWidget(documentMode=True)
+    pages = (
+        ("Home", home_page),
+        ("Tokens", lambda: tokens_page(window.tracked)),
+        ("Projects", lambda: projects_page(window.tracked, choose)),
+    )
     for name, build in pages:
         page, page_shows = build()
         tabs.addTab(page, name)
         shows += page_shows
+    shows.append(show_choices)
 
     central = QWidget()
     layout = QVBoxLayout(central)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(0)
-    banner = QLabel(objectName="banner", wordWrap=True)
     layout.addWidget(banner)
     layout.addWidget(tabs)
 
-    window = MainWindow(banner, shows)
     window.setWindowTitle("Headroom")
     window.setCentralWidget(central)
     # AID-055: every page fits in less than the 920x640 from before AID-045, so that stays the floor. Within the
