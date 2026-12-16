@@ -415,7 +415,8 @@ def _load_close_choice(path: Path) -> str:
         choice = json.loads(path.read_text(encoding="utf-8"))["on_close"]
         if choice not in CLOSE_CHOICES:
             raise ValueError("not a close choice")
-    except (OSError, ValueError, LookupError, TypeError) as exc:
+    # Very deep nesting raises RecursionError, which must not stop start() before its timer (PR #20 review R1).
+    except (OSError, ValueError, LookupError, TypeError, RecursionError) as exc:
         log.info("No saved close choice: %s", type(exc).__name__)  # the type only: never the file's text
         return ""
     return choice

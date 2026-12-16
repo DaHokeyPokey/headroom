@@ -850,6 +850,23 @@ class RefreshWorkerTest(unittest.TestCase):
         self.settings.mkdir()  # there, but not a file that can be read
         self.assertEqual(self.choice_after_restart(), [""])
 
+    def test_a_deeply_nested_close_choice_counts_as_unanswered_and_the_refresh_still_starts(self):
+        # PR #20 review R1: json.loads raised RecursionError, which escaped start() before its timer was made, so no
+        # refresh or archive copy ever ran.
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")  # as test_limits' deep file
+        choices = []
+        self.worker.close_choice_loaded.connect(choices.append)
+
+        with self.assertLogs(worker_module.log, "INFO") as logs:
+            self.worker.start()
+
+        self.assertEqual(choices, [""])
+        self.assertTrue(self.worker._timer.isActive())
+        self.assertEqual(len(self.results), 1)  # the first refresh ran
+        self.assertIn("INFO:headroom.worker:No saved close choice: RecursionError", logs.output)
+        self.assertNotIn("[[", "\n".join(logs.output))
+
     def test_a_linked_settings_file_is_neither_read_nor_written_through(self):
         outside = self.root / "outside"
         outside.mkdir()
