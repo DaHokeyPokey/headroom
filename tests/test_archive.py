@@ -185,6 +185,29 @@ class ArchiveSessionsTest(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(self.archived("p/s.jsonl"), LINE)
 
+    def test_a_stop_ends_the_copy_between_files_and_keeps_whole_copies(self):
+        # Issue #23: quitting waited for the whole copy. A stop ends it before the next file, so every copy made is
+        # whole (D-033), and the next run copies the rest.
+        for name in ("a", "b", "c"):
+            self.write(f"p/{name}.jsonl")
+        stop = threading.Event()
+        real = archive._copy_if_changed
+
+        def copy_then_quit(*args):
+            copied = real(*args)
+            stop.set()  # the app quits while the first file is copied
+            return copied
+
+        with mock.patch.object(archive, "_copy_if_changed", side_effect=copy_then_quit) as copies:
+            with self.assertRaises(archive.Stopped):
+                archive.archive_sessions(self.source, self.archive, stop)
+
+        self.assertEqual(copies.call_count, 1)
+        archived = list((self.archive / "p").iterdir())
+        self.assertEqual(len(archived), 1)  # one whole copy, and no temporary file
+        self.assertEqual(archived[0].read_text(encoding="utf-8"), LINE)
+        self.assertEqual(self.run_archive(), 2)
+
     def test_failed_replace_keeps_old_copy(self):
         src = self.write("p/s.jsonl")
         self.run_archive()

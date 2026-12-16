@@ -1420,6 +1420,37 @@ class TrayTest(unittest.TestCase):
         self.assertFalse(self.window.isVisible())
         self.assertEqual(self.saved, [])
 
+    def test_quitting_hides_the_tray_icon_and_the_window_before_the_app_quits(self):
+        # Issue #23 (AID-056): the worker is stopped once the event loop ends, so nothing may stay on screen meanwhile,
+        # least of all a tray icon that can no longer answer.
+        self.quit_patch.stop()  # the real quit_app, with only the app's own quit faked
+        on_screen = []
+
+        def app_quit():
+            on_screen.append((self.window.tray.isVisible(), self.window.isVisible()))
+
+        with mock.patch.object(window_module.QApplication, "quit", side_effect=app_quit):
+            self.close("quit")  # the first-close question, answered Quit
+            self.window.show()
+            self.window.tray.show()
+            self.menu_action("Quit").trigger()
+
+        self.assertEqual(on_screen, [(False, False), (False, False)])
+
+    def test_a_click_or_double_click_on_the_tray_icon_shows_the_window(self):
+        # Issue #23: only the menu's Show Headroom brought the window back.
+        reasons = QSystemTrayIcon.ActivationReason
+        for reason in (reasons.Trigger, reasons.DoubleClick):
+            with self.subTest(reason=reason):
+                self.window.hide()
+
+                self.window.tray.activated.emit(reason)
+
+                self.assertTrue(self.window.isVisible())
+        self.window.hide()
+        self.window.tray.activated.emit(reasons.Context)  # a right click opens the menu only
+        self.assertFalse(self.window.isVisible())
+
     def test_the_question_gives_hide_or_quit_and_esc_or_its_close_button_dismisses_it(self):
         def answer(act) -> str | None:
             QTimer.singleShot(0, lambda: act(QApplication.activeModalWidget()))

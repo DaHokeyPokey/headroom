@@ -20,14 +20,19 @@ log = logging.getLogger(__name__)
 _run_lock = threading.Lock()
 
 
+class Stopped(Exception):
+    """The app is quitting, so the refresh ends between files (AID-056). Every copy made so far is whole."""
+
+
 class _Refused(OSError):
     """A copy refused on purpose. Its message is a fixed reason, safe to log."""
 
 
-def archive_sessions(source: Path, archive: Path) -> tuple[int, int]:
+def archive_sessions(source: Path, archive: Path, stop: threading.Event | None = None) -> tuple[int, int]:
     """Copy new or changed *.jsonl files from source into archive. Returns (copied, failed): failed counts folders
     that could not be listed and files that could not be copied, so the pages can say totals may be behind.
-    A source folder or file gone since the listing has nothing to copy, so it does not count."""
+    A source folder or file gone since the listing has nothing to copy, so it does not count.
+    Raises Stopped before the next file once stop is set."""
     with _run_lock:
         # Never read through a linked sessions folder or its parent, or write through a linked archive or its parent.
         for root in (source, source.parent, archive, archive.parent):
@@ -60,6 +65,8 @@ def archive_sessions(source: Path, archive: Path) -> tuple[int, int]:
             # os.walk follows junctions on Windows, so linked folders are pruned here.
             dirnames[:] = [d for d in dirnames if not skipped(here / d)]
             for name in filenames:
+                if stop is not None and stop.is_set():
+                    raise Stopped
                 src = here / name
                 if not name.endswith(".jsonl") or skipped(src):
                     continue

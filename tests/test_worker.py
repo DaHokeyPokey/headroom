@@ -591,8 +591,8 @@ class RefreshWorkerTest(unittest.TestCase):
         self.write_session(assistant("msg_1", "req_1"))
         real = worker_module.archive_sessions
 
-        def one_failed(source, archive):
-            copied, _ = real(source, archive)
+        def one_failed(*args):
+            copied, _ = real(*args)
             return copied, 1
 
         with mock.patch.object(worker_module, "archive_sessions", one_failed):
@@ -609,8 +609,8 @@ class RefreshWorkerTest(unittest.TestCase):
         self.write_session(assistant("msg_1", "req_1"))
         real = worker_module.archive_sessions
 
-        def one_failed(source, archive):
-            copied, _ = real(source, archive)
+        def one_failed(*args):
+            copied, _ = real(*args)
             return copied, 1
 
         with (
@@ -944,6 +944,161 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(len(save_threads), 1)
         self.assertNotEqual(save_threads[0], threading.get_ident())
         self.assertEqual(self.choice_after_restart(), ["quit"])
+
+    def write_two_sessions(self):
+        self.write_session(assistant("msg_1", "req_1"))
+        other = self.session.with_name("sess-2.jsonl")
+        other.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
+
+    def after_restart(self) -> tuple:
+        """A new worker on the same app folder, after its first refresh: that refresh's archive error and totals, and
+        the message IDs then stored, so rows read again can be told from rows left from before."""
+        again = RefreshWorker(
+            self.source, self.pi_source, self.archive, self.root / "app" / "usage.duckdb", self.status_path,
+            self.codex_path,
+        )
+        results = []
+        again.refreshed.connect(results.append)
+        try:
+            again.run_cycle()
+            ids = [row[0] for row in again._con.execute("SELECT message_id FROM token_usage ORDER BY 1").fetchall()]
+        finally:
+            again.stop()
+        return results[0].archive_error, results[0].totals, ids
+
+    def test_a_stop_during_the_archive_copy_ends_the_refresh_without_a_checkpoint(self):
+        # Issue #23 (AID-056): quitting waited for the whole first refresh. A stopped refresh ends like a failed one,
+        # but with no error shown and nothing sent, and the next start copies and reads the files.
+        self.write_two_sessions()
+        real = archive_module._copy_if_changed
+
+        def copy_then_quit(*args):
+            copied = real(*args)
+            self.worker.stopping.set()
+            return copied
+
+        with (
+            mock.patch.object(archive_module, "_copy_if_changed", side_effect=copy_then_quit),
+            self.assertLogs(worker_module.log, "INFO") as logs,
+        ):
+            self.worker.run_cycle()
+
+        self.assertEqual(logs.output, ["INFO:headroom.worker:Refresh stopped early: Headroom is quitting"])
+        self.assertEqual((self.results, self.failures), ([], []))
+        self.assertEqual(len(list((self.archive / PROJECT).iterdir())), 1)  # one whole copy
+        self.assertEqual(worker_module.store.read_files(self.worker._con), {})
+        self.worker.stop()
+        self.assertEqual(self.after_restart(), (None, (20, 40, 60, 80, 200), ["msg_1", "msg_2"]))
+
+    def test_a_stop_while_a_rebuild_reads_files_rolls_it_back(self):
+        # Issue #23 (AID-056): the stop ends the read between files, and the rebuild's clear and rows roll back as for
+        # a failed refresh, so no checkpoint or partial row is kept and the next start reads the files again.
+        self.write_two_sessions()
+        self.worker.run_cycle()
+        con = self.worker._con
+        before = (worker_module.store.read_files(con), worker_module.store.token_totals(con))
+        self.rewrite_session(b"msg_1", b"msg_9")  # a rewrite, so the next refresh rebuilds
+        real = worker_module.read_token_rows
+        reads = []
+
+        def read_then_quit(archive, path):
+            reads.append(path.name)
+            self.worker.stopping.set()  # the app quits while the first file is read
+            return real(archive, path)
+
+        with (
+            mock.patch.object(worker_module, "read_token_rows", side_effect=read_then_quit),
+            self.assertLogs(worker_module.log, "INFO") as logs,
+        ):
+            self.worker.run_cycle()
+
+        self.assertEqual(len(reads), 1)
+        self.assertIn("INFO:headroom.worker:Refresh stopped early: Headroom is quitting", logs.output)
+        self.assertEqual(len(self.results), 1)  # only the first refresh's
+        self.assertEqual(self.failures, [])
+        self.assertEqual((worker_module.store.read_files(con), worker_module.store.token_totals(con)), before)
+        self.worker.stop()
+        self.assertEqual(self.after_restart(), (None, (20, 40, 60, 80, 200), ["msg_2", "msg_9"]))  # not msg_1
+
+    def test_a_stop_while_a_rebuild_looks_up_recorded_cwds_ends_it_before_the_next_file(self):
+        # PR #26 review 1 (R1): before reading rows, a rebuild reads every Claude Code file for its recorded cwd, to
+        # the end of a file that records none, and that pass went on after the stop.
+        for name, msg_id in (("a.jsonl", "msg_1"), ("b.jsonl", "msg_2"), ("c.jsonl", "msg_3")):
+            self.claude_file(name, None, msg_id)
+        self.worker.run_cycle()
+        con = self.worker._con
+
+        def state():
+            ids = self.stored("SELECT message_id FROM token_usage ORDER BY 1")
+            return worker_module.store.read_files(con), worker_module.store.token_totals(con), ids
+
+        before = state()
+        rewritten = self.source / "D--work-app" / "a.jsonl"
+        rewritten.write_bytes(rewritten.read_bytes().replace(b"msg_1", b"msg_9"))  # same size: the next refresh rebuilds
+        later = rewritten.stat().st_mtime_ns + 1_000_000_000
+        os.utime(rewritten, ns=(later, later))
+        real = worker_module.recorded_cwd
+        lookups = []
+
+        def look_up_then_quit(archive, path, size):
+            lookups.append(path.name)
+            self.worker.stopping.set()  # the app quits during the first lookup
+            return real(archive, path, size)
+
+        with (
+            mock.patch.object(worker_module, "recorded_cwd", side_effect=look_up_then_quit),
+            self.assertLogs(worker_module.log, "INFO") as logs,
+        ):
+            self.worker.run_cycle()
+
+        self.assertEqual(len(lookups), 1)
+        self.assertIn("INFO:headroom.worker:Refresh stopped early: Headroom is quitting", logs.output)
+        self.assertEqual(len(self.results), 1)  # only the first refresh's
+        self.assertEqual(self.failures, [])
+        self.assertEqual(state(), before)
+        self.worker.stop()
+        self.assertEqual(self.after_restart(), (None, (30, 60, 90, 120, 300), ["msg_2", "msg_3", "msg_9"]))
+
+    def test_quitting_during_a_refresh_ends_it_early_and_saves_the_close_choice_first(self):
+        # Issue #23 (AID-056, AID-048): stop_worker no longer waits for the whole refresh, and a close choice queued
+        # before it is still saved on the worker's thread before the database closes.
+        class Window(QObject):
+            chosen = Signal(str)
+
+        self.write_two_sessions()
+        self.settings.parent.mkdir(parents=True)
+        window = Window()
+        window.chosen.connect(self.worker.save_close_choice)
+        thread = QThread()
+        self.worker.moveToThread(thread)
+        thread.started.connect(self.worker.start)
+        reading = threading.Event()
+        real = worker_module.read_token_rows
+        reads = []
+
+        def slow_read(archive, path):
+            reads.append(path.name)
+            reading.set()
+            self.worker.stopping.wait(10)  # a long read, until the app quits
+            return real(archive, path)
+
+        with (
+            mock.patch.object(worker_module, "read_token_rows", side_effect=slow_read),
+            self.assertLogs(worker_module.log, "INFO") as logs,
+        ):
+            thread.start()
+            try:
+                self.assertTrue(reading.wait(10))
+                window.chosen.emit("quit")  # queued behind the refresh in progress
+            finally:  # also when the read never started, so no thread is left running
+                stop_worker(self.worker, thread)
+
+        self.assertTrue(thread.isFinished())
+        self.assertEqual(len(reads), 1)
+        self.assertIn("INFO:headroom.worker:Refresh stopped early: Headroom is quitting", logs.output)
+        self.assertEqual((self.results, self.failures), ([], []))
+        self.assertEqual(self.choice_after_restart(), ["quit"])
+        self.assertEqual(self.after_restart(), (None, (20, 40, 60, 80, 200), ["msg_1", "msg_2"]))
 
     def stored(self, sql: str) -> list:
         return self.worker._con.execute(sql).fetchall()
