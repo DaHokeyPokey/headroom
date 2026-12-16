@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 
 from PySide6.QtCharts import QBarCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QSignalBlocker, QSize, Qt, Signal, Slot
+from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QSignalBlocker, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -44,6 +44,8 @@ COPY_FAILED = (
     "Some session files could not be copied from Claude Code or Pi, so token totals may be behind. "
     "Details are in headroom.log."
 )
+READING = "Reading session files. Token numbers update when it finishes."
+READING_NOTE_MS = 3_000  # a refresh still running after this gets the READING note (AID-062)
 LIMIT_FILES = {"Claude": ("statusline-last.json", NO_LIMITS), "Codex": ("codex-limit-last.json", NO_CODEX_LIMITS)}
 FILE_PROBLEMS = {"missing": "not found", "refused": "can't be read", "unreadable": "can't be read"}  # D-031
 COLUMNS = ("Input", "Output", "Cache write", "Cache read", "Total")  # the store's order for its five sums
@@ -587,6 +589,8 @@ class MainWindow(QMainWindow):
         self._banner = banner
         self._shows = shows
         self._last: Refresh | None = None  # the last good refresh, drawn again when one fails
+        self._reading = QTimer(self, singleShot=True)  # started by a refresh in progress, stopped when it ends
+        self._reading.timeout.connect(self._show_reading)
         self.tray: QSystemTrayIcon | None = None  # None with no system tray: closing quits (AID-049)
         self.close_choice = ""  # not answered until the worker's load arrives or the owner answers (AID-048)
         self._quitting = False
@@ -636,6 +640,11 @@ class MainWindow(QMainWindow):
     def show_refresh(self, refresh: Refresh) -> None:
         self._last = refresh
         self._draw(refresh)
+        if refresh.in_progress:  # the banner keeps its lines until the refresh ends; a long one gets a note (AID-062)
+            if not self._reading.isActive():
+                self._reading.start(READING_NOTE_MS)
+            return
+        self._reading.stop()
         failed = refresh.archive_error is not None
         set_text(self._banner, banner_text(refresh.format_problems, failed, refresh.copy_failures))
 
@@ -643,9 +652,14 @@ class MainWindow(QMainWindow):
     def show_failure(self, error_type: str) -> None:
         # The error type is already in the log; the screen gets a safe message only. The last good data is drawn
         # again, so its numbers and stamps stay while time-based text such as a reset countdown moves on.
+        self._reading.stop()
         self._draw(self._last)
         problems, copy_failures = (self._last.format_problems, self._last.copy_failures) if self._last else (0, 0)
         set_text(self._banner, banner_text(problems, True, copy_failures))
+
+    def _show_reading(self) -> None:
+        """Add the READING note under the banner's lines; the refresh's end sets them again without it."""
+        set_text(self._banner, "\n".join(filter(None, (self._banner.text(), READING))))
 
     def _draw(self, refresh: Refresh | None) -> None:
         now = datetime.now(UTC)

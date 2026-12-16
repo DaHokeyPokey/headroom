@@ -41,13 +41,14 @@ class Refresh(NamedTuple):
     format_problems: int  # lines across the archive that failed the format check (D-022)
     archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
     copy_failures: int = 0  # Claude Code and Pi folders or files not listed or copied, summed from archive_sessions
+    in_progress: bool = False  # sent before the copy and read: new limit readings, the rest as last finished (AID-062)
 
 
 class RefreshWorker(QObject):
     """Move it to a QThread and start it from that thread's started signal. Every tick then runs on that one thread,
     one at a time, so archive runs never overlap (CSC-005)."""
 
-    refreshed = Signal(object)  # a Refresh
+    refreshed = Signal(object)  # a Refresh: each refresh sends one in progress, then the finished one (AID-062)
     failed = Signal(str)  # the error type only: an error message could quote file contents
     close_choice_loaded = Signal(str)  # a CLOSE_CHOICES value, or "" when not answered yet (AID-048)
 
@@ -74,6 +75,7 @@ class RefreshWorker(QObject):
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
         self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
         self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by day, by project)
+        self._finished: Refresh | None = None  # the last refresh that ended without an error or a stop
         # Set from the UI thread as the app quits, so a refresh in progress ends between files (AID-056).
         self.stopping = threading.Event()
 
@@ -147,6 +149,19 @@ class RefreshWorker(QObject):
     def _cycle(self) -> Refresh:
         if self._con is None:
             self._open()
+        # First, so the limit cards fill while a long copy or rebuild runs (AID-062). Each read is guarded, so a failing
+        # one stops neither the other nor the copy: Claude Code deletes its old session files. The weekly reset anchors
+        # the token slices (AID-022); this anchor is for the send below.
+        limits, limit_error = _read_limits(self._limits)
+        codex_limits, codex_error = _read_limits(self._codex_limits)
+        anchor = _week_end(limits["seven_day"], datetime.now(UTC))
+        readings = {
+            "limits": limits, "limit_file_state": self._limits.file_state,
+            "codex_limits": codex_limits, "codex_file_state": self._codex_limits.file_state,
+        }
+        # Tokens and the banner's counts stay as the last finished refresh had them, so nothing flickers meanwhile.
+        last = self._finished or self._result(anchor, readings, None, 0)
+        self.refreshed.emit(last._replace(**readings, in_progress=True))
         archive_error, copy_failures = None, 0
         try:
             if self._legacy_rows:  # checked before copying, which would make a new archive in place of a missing one
@@ -160,16 +175,17 @@ class RefreshWorker(QObject):
         except Exception as exc:  # limits have their own file, so an archive failure must not stop them (review 4)
             log.error("Archive refresh failed: %s", type(exc).__name__)
             archive_error = type(exc).__name__
-        # After the copy, which a failing limit read must not stop: Claude Code deletes its old session files. The
-        # weekly reset anchors the token slices (AID-022).
-        limits = self._limits.refresh()
-        codex_limits = self._codex_limits.refresh()
-        anchor = _week_end(limits["seven_day"], datetime.now(UTC))
+        if limit_error or codex_error:  # reported once the copy is done, as when the limits were read after it
+            raise limit_error or codex_error
+        # Taken again after the copy and read, which can take minutes, so the week moves on past a reset passed
+        # meanwhile and holds the lines just read (PR #30 review R1). The weekly reading is still the one read first.
+        now = datetime.now(UTC)
+        anchor = _week_end(limits["seven_day"], now)
         if archive_error is None:
             try:
                 con = self._con
                 self._tokens = (
-                    datetime.now(UTC),
+                    now,
                     store.token_totals(con),
                     (anchor, store.tokens_by_slice(con, anchor)),
                     store.tokens_by_day(con),
@@ -178,6 +194,11 @@ class RefreshWorker(QObject):
             except Exception as exc:  # as above: the last good token read stays
                 log.error("Archive refresh failed: %s", type(exc).__name__)
                 archive_error = type(exc).__name__
+        self._finished = self._result(anchor, readings, archive_error, copy_failures)
+        return self._finished
+
+    def _result(self, anchor: datetime, readings: dict, archive_error: str | None, copy_failures: int) -> Refresh:
+        """A Refresh with these limit readings and the last good token read, or no tokens before one commits."""
         no_tokens = (None, (0, 0, 0, 0, 0), (anchor, []), [], [])
         refreshed_at, totals, by_slice, by_day, by_project = self._tokens or no_tokens
         return Refresh(
@@ -186,10 +207,7 @@ class RefreshWorker(QObject):
             by_slice=by_slice,
             by_day=by_day,
             by_project=by_project,
-            limits=limits,
-            limit_file_state=self._limits.file_state,
-            codex_limits=codex_limits,
-            codex_file_state=self._codex_limits.file_state,
+            **readings,
             format_problems=sum(self._problems.values()),
             archive_error=archive_error,
             copy_failures=copy_failures,
@@ -362,6 +380,15 @@ def _week_end(weekly: LimitReading | None, now: datetime) -> datetime:
     while end <= now:
         end += WEEK
     return end
+
+
+def _read_limits(tracker: LimitTracker) -> tuple[dict[str, LimitReading | None], Exception | None]:
+    """The tracker's readings and no error, or on a failure its last good readings and the error, so the refresh goes
+    on to the copy (AID-062)."""
+    try:
+        return tracker.refresh(), None
+    except Exception as exc:
+        return tracker.last(), exc
 
 
 def _version(path: Path) -> tuple[int, int]:

@@ -61,6 +61,10 @@ class LimitTracker:
             self._last[window] = fresh
         return dict(self._last)
 
+    def last(self) -> dict[str, LimitReading | None]:
+        """The last good reading per window, as refresh returned it, without reading the file."""
+        return dict(self._last)
+
     def _read(self) -> tuple[datetime, object] | None:
         """The file time and rate_limits from one whole version of the file, or None. Sets file_state."""
         if not self._inspect():
