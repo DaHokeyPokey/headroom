@@ -1032,7 +1032,7 @@ class MainWindowTest(unittest.TestCase):
     def test_history_with_only_rows_without_tokens_says_there_is_no_token_data(self):
         self.window.show_refresh(REFRESH._replace(by_day=[day_row(15, counts=(0, 0, 0, 0))]))
 
-        texts = self.texts()  # the Home cards have tokens, from by_project
+        texts = self.texts()  # the Tokens card still has data, from by_project
         self.assertIn(NO_TOKENS, texts)
         self.assertNotIn(NO_MATCH, texts)
         self.assertTrue(self.tree().isHidden())
