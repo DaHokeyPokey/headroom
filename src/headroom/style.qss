@@ -9,7 +9,9 @@ QWidget {
     font-size: 14px;
 }
 
-QMainWindow {
+/* Settings and the first-close question are dialogs: QWidget's light text needs the dark background. */
+QMainWindow,
+QDialog {
     background: #111318;
 }
 
@@ -199,4 +201,20 @@ QChartView {
 
 QChartView:focus {
     border-color: #7c8cff;
+}
+
+/* The tray icon's menu. */
+QMenu {
+    background: #181b22;
+    border: 1px solid #2a2e38;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 6px 18px;
+    border-radius: 6px;
+}
+
+QMenu::item:selected {
+    background: #2a2e38;
 }

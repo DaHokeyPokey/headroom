@@ -121,6 +121,14 @@ def prepare_data_folder(data: Path) -> QLockFile | None:
     return lock
 
 
+def stop_worker(worker: RefreshWorker, thread: QThread) -> None:
+    """Close the database on the worker's thread, then end the thread. The stop is queued behind any refresh in
+    progress and any close choice the window sent before the app quit, so that choice is saved first (AID-048)."""
+    QMetaObject.invokeMethod(worker, "stop", Qt.ConnectionType.BlockingQueuedConnection)
+    thread.quit()
+    thread.wait()
+
+
 def main() -> int:
     # Before any window, so the taskbar groups the app under its own icon, not Python's.
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Headroom")
@@ -153,6 +161,11 @@ def main() -> int:
     # Queued to the window's UI thread, and connected before the first refresh can arrive.
     worker.refreshed.connect(window.show_refresh)
     worker.failed.connect(window.show_failure)
+    # The close choice is loaded and saved on the worker's thread only (AID-048).
+    worker.close_choice_loaded.connect(window.show_close_choice)
+    window.close_choice_chosen.connect(worker.save_close_choice)
+    # The window can hide to the tray, and closing Settings must not end the app, so MainWindow quits it itself.
+    app.setQuitOnLastWindowClosed(False)
     thread = QThread()
     worker.moveToThread(thread)
     thread.started.connect(worker.start)
@@ -160,10 +173,7 @@ def main() -> int:
     window.show()
     fit_to_screen(window)  # its frame is known once it is shown (AID-050)
     code = app.exec()
-    # Close the database on the worker's thread, after any refresh in progress, then end the thread.
-    QMetaObject.invokeMethod(worker, "stop", Qt.ConnectionType.BlockingQueuedConnection)
-    thread.quit()
-    thread.wait()
+    stop_worker(worker, thread)
     lock.unlock()
     return code
 

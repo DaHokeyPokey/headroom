@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Slot
+from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
 
 import duckdb
 
@@ -18,7 +18,9 @@ from headroom import archive as archive_module
 from headroom import limits as limits_module
 from headroom import worker as worker_module
 from headroom.limits import LimitReading
-from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
+from headroom.__main__ import (
+    data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, stop_worker, take_lock,
+)
 from headroom.paths import app_data_dir, is_link
 from headroom.window import project_days, project_label
 from headroom.worker import RefreshWorker
@@ -794,6 +796,154 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(len(work_threads), 1)
         self.assertNotEqual(work_threads[0], main)
         self.assertEqual(catcher.thread_id, main)
+
+    @property
+    def settings(self) -> Path:
+        return self.root / "app" / "settings.json"  # beside the database, in the made-up app folder
+
+    def choice_after_restart(self) -> list[str]:
+        """The close choice a new worker on the same app folder sends when it starts (AID-048)."""
+        again = RefreshWorker(
+            self.source, self.pi_source, self.archive, self.root / "app" / "usage.duckdb", self.status_path,
+            self.codex_path,
+        )
+        choices = []
+        again.close_choice_loaded.connect(choices.append)
+        try:
+            again.start()
+        finally:
+            again.stop()
+        return choices
+
+    def test_with_no_saved_close_choice_the_start_sends_unanswered(self):
+        self.assertEqual(self.choice_after_restart(), [""])
+        self.assertFalse(self.settings.exists())
+
+    def test_a_saved_close_choice_is_sent_on_the_next_start(self):
+        # D-079: the answer survives a restart.
+        self.settings.parent.mkdir(parents=True)  # made at startup, before the worker (D-044)
+        for choice in ("hide", "quit"):
+            with self.subTest(choice=choice):
+                self.worker.save_close_choice(choice)
+
+                self.assertEqual(self.choice_after_restart(), [choice])
+
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), {"on_close": "quit"})
+        self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
+
+    def test_an_invalid_or_unreadable_close_choice_counts_as_unanswered_and_its_text_is_never_logged(self):
+        self.settings.parent.mkdir(parents=True)
+        texts = (
+            f'{{"on_close": "{SECRET}"}}', f"{SECRET} is not JSON", '{"on_close": ["hide"]}', '["hide"]', '"hide"',
+            "{}", "\udcff",  # the last is not UTF-8 once written with surrogateescape
+        )
+        for text in texts:
+            with self.subTest(text=text):
+                self.settings.write_text(text, encoding="utf-8", errors="surrogateescape")
+
+                with self.assertLogs(worker_module.log, "INFO") as logs:
+                    self.assertEqual(self.choice_after_restart(), [""])
+
+                self.assertTrue(any("close choice" in line for line in logs.output))
+                self.assertNotIn(SECRET, "\n".join(logs.output))
+        self.settings.unlink()
+        self.settings.mkdir()  # there, but not a file that can be read
+        self.assertEqual(self.choice_after_restart(), [""])
+
+    def test_a_deeply_nested_close_choice_counts_as_unanswered_and_the_refresh_still_starts(self):
+        # PR #20 review R1: json.loads raised RecursionError, which escaped start() before its timer was made, so no
+        # refresh or archive copy ever ran.
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")  # as test_limits' deep file
+        choices = []
+        self.worker.close_choice_loaded.connect(choices.append)
+
+        with self.assertLogs(worker_module.log, "INFO") as logs:
+            self.worker.start()
+
+        self.assertEqual(choices, [""])
+        self.assertTrue(self.worker._timer.isActive())
+        self.assertEqual(len(self.results), 1)  # the first refresh ran
+        self.assertIn("INFO:headroom.worker:No saved close choice: RecursionError", logs.output)
+        self.assertNotIn("[[", "\n".join(logs.output))
+
+    def test_a_failed_save_keeps_the_last_saved_choice_and_leaves_no_temporary_file(self):
+        # PR #20 review R3: a save that fails leaves settings.json as it was, so the next start loads the last saved
+        # choice; it does not ask again.
+        self.settings.parent.mkdir(parents=True)
+        self.worker.save_close_choice("quit")
+
+        with (
+            mock.patch.object(worker_module.os, "replace", side_effect=PermissionError("settings.json is in use")),
+            self.assertLogs(worker_module.log, "WARNING") as logs,
+        ):
+            self.worker.save_close_choice("hide")
+
+        self.assertEqual(logs.output, ["WARNING:headroom.worker:The close choice was not saved: PermissionError"])
+        self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
+        self.assertEqual(self.choice_after_restart(), ["quit"])
+
+    def test_a_linked_settings_file_is_neither_read_nor_written_through(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "settings.json").write_text('{"on_close": "hide"}', encoding="utf-8")
+        self.settings.parent.mkdir(parents=True)
+        try:
+            os.symlink(outside / "settings.json", self.settings)
+        except OSError:
+            self.skipTest("creating symlinks needs Developer Mode or admin on Windows")
+
+        self.assertEqual(self.choice_after_restart(), [""])
+        self.worker.save_close_choice("quit")  # replaces the link itself
+
+        self.assertEqual((outside / "settings.json").read_text(encoding="utf-8"), '{"on_close": "hide"}')
+        self.assertFalse(is_link(self.settings))
+        self.assertEqual(self.choice_after_restart(), ["quit"])
+
+    def test_the_close_choice_is_never_saved_through_a_linked_app_folder(self):
+        # D-033's rule for the app folder: never write through a link.
+        outside = self.root / "outside"
+        outside.mkdir()
+        make_dir_link(outside, self.root / "linked-app")
+        app = self.root / "linked-app"
+        linked = RefreshWorker(
+            self.source, self.pi_source, app / "archive", app / "usage.duckdb", self.status_path, self.codex_path,
+        )
+
+        with self.assertLogs(worker_module.log, "WARNING") as logs:
+            linked.save_close_choice("hide")
+
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(logs.output, ["WARNING:headroom.worker:The close choice was not saved: OSError"])
+
+    def test_a_close_choice_sent_as_the_app_quits_is_saved_on_the_worker_thread_before_it_stops(self):
+        # AID-048: a "quit" answer is queued to the worker just before the event loop ends, and the shutdown that
+        # closes the database must still run it.
+        class Window(QObject):
+            chosen = Signal(str)
+
+        self.settings.parent.mkdir(parents=True)
+        window = Window()
+        window.chosen.connect(self.worker.save_close_choice)
+        thread = QThread()
+        self.worker.moveToThread(thread)
+        thread.started.connect(self.worker.start)
+        save_threads = []
+        real_save = worker_module._save_close_choice
+
+        def save(*args):
+            save_threads.append(threading.get_ident())
+            return real_save(*args)
+
+        with mock.patch.object(worker_module, "_save_close_choice", side_effect=save):
+            thread.start()
+            window.chosen.emit("quit")  # queued behind the first refresh
+            stop_worker(self.worker, thread)
+
+        self.assertTrue(thread.isFinished())
+        self.assertEqual(len(save_threads), 1)
+        self.assertNotEqual(save_threads[0], threading.get_ident())
+        self.assertEqual(self.choice_after_restart(), ["quit"])
 
     def stored(self, sql: str) -> list:
         return self.worker._con.execute(sql).fetchall()
