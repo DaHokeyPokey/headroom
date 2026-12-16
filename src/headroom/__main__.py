@@ -122,8 +122,10 @@ def prepare_data_folder(data: Path) -> QLockFile | None:
 
 
 def stop_worker(worker: RefreshWorker, thread: QThread) -> None:
-    """Close the database on the worker's thread, then end the thread. The stop is queued behind any refresh in
-    progress and any close choice the window sent before the app quit, so that choice is saved first (AID-048)."""
+    """Close the database on the worker's thread, then end the thread. A refresh in progress ends early, between
+    files (AID-056). The stop is queued behind it and any close choice the window sent before the app quit, so that
+    choice is saved first (AID-048)."""
+    worker.stopping.set()
     QMetaObject.invokeMethod(worker, "stop", Qt.ConnectionType.BlockingQueuedConnection)
     thread.quit()
     thread.wait()

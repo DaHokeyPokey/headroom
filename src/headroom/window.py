@@ -645,6 +645,11 @@ class MainWindow(QMainWindow):
 
     def quit_app(self) -> None:
         self._quitting = True  # so the window, closed on the way out, neither asks nor hides
+        # At once: the worker is stopped after the event loop ends, and an icon left meanwhile could not answer
+        # (AID-056).
+        self.hide()
+        if self.tray is not None:
+            self.tray.hide()
         QApplication.quit()
 
     @Slot(str)
@@ -795,6 +800,9 @@ def build_main_window() -> MainWindow:
         # The icon __main__.py loaded for the window, so headroom.ico is never read again (AID-049).
         window.tray = QSystemTrayIcon(QApplication.windowIcon(), window)
         window.tray.setContextMenu(tray_menu(window))
+        # A click or double click on the icon does what the menu's Show Headroom does (AID-056).
+        clicks = (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
+        window.tray.activated.connect(lambda reason: bring_up(window) if reason in clicks else None)
         shows.append(tray_show(window.tray))
         window.tray.show()
     else:

@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import NamedTuple
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from headroom import store
-from headroom.archive import archive_sessions
+from headroom.archive import Stopped, archive_sessions
 from headroom.limits import LimitReading, LimitTracker
 from headroom.paths import is_link, is_link_entry
 from headroom.sessions import READ_RULES, project_key, project_name, read_pi_rows, read_token_rows, recorded_cwd
@@ -73,6 +74,8 @@ class RefreshWorker(QObject):
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
         self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
         self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by day, by project)
+        # Set from the UI thread as the app quits, so a refresh in progress ends between files (AID-056).
+        self.stopping = threading.Event()
 
     @Slot()
     def start(self) -> None:
@@ -106,6 +109,9 @@ class RefreshWorker(QObject):
     def run_cycle(self) -> None:
         try:
             result = self._cycle()
+        except Stopped:  # rolled back as a failure is, but nothing to show: the app is quitting (AID-056)
+            log.info("Refresh stopped early: Headroom is quitting")
+            return
         except Exception as exc:  # one failed refresh must not stop the next
             log.error("Refresh failed: %s", type(exc).__name__)
             self.failed.emit(type(exc).__name__)
@@ -146,9 +152,11 @@ class RefreshWorker(QObject):
             if self._legacy_rows:  # checked before copying, which would make a new archive in place of a missing one
                 _require_archive(self._archive)
             # Set before the scan, so a failed scan still shows that the copy was incomplete (PR #3 review 5).
-            _, copy_failures = archive_sessions(self._source, self._archive)
+            _, copy_failures = archive_sessions(self._source, self._archive, self.stopping)
             copy_failures += self._archive_pi()
             self._read_archive()
+        except Stopped:
+            raise
         except Exception as exc:  # limits have their own file, so an archive failure must not stop them (review 4)
             log.error("Archive refresh failed: %s", type(exc).__name__)
             archive_error = type(exc).__name__
@@ -206,7 +214,7 @@ class RefreshWorker(QObject):
         if is_link(self._archive.parent):
             log.warning("Archive skipped: %s is a link", self._archive.parent.name)
             return 1
-        return archive_sessions(self._pi_source, self._archive / PI_FOLDER)[1]
+        return archive_sessions(self._pi_source, self._archive / PI_FOLDER, self.stopping)[1]
 
     def _read_archive(self) -> None:
         """Read new or changed archived files into the database, or raise."""
@@ -259,6 +267,8 @@ class RefreshWorker(QObject):
             if rebuild:
                 store.clear_token_rows(self._con)
             for path, version in changed:
+                if self.stopping.is_set():
+                    raise Stopped  # rolled back below, so no checkpoint or partial row is kept
                 rel = path.relative_to(self._archive)
                 pi = _pi_folder(rel.parts[0])
                 parsed = read_pi_rows(path) if pi else read_token_rows(self._archive, path)
