@@ -152,6 +152,16 @@ def reading(
     return LimitReading(updated_at=updated_at, used_percentage=percent, resets_at=resets_at)
 
 
+# A reading with its update stamp on one card in each row of Home, and no reading on the other.
+ONE_READING_PER_ROW = REFRESH._replace(
+    limits={"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": None},
+    limit_file_state="found",
+    codex_limits={"five_hour": None, "seven_day": reading(local(2026, 11, 16, 9, 0), 17, local(2026, 11, 13, 12, 7))},
+    codex_file_state="unreadable",
+)
+ONE_READING_PER_ROW_NOW = local(2026, 11, 13, 14, 41)  # before either reset
+
+
 class FormatTest(unittest.TestCase):
     def test_compact_numbers(self):
         cases = {
@@ -525,28 +535,30 @@ class MainWindowTest(unittest.TestCase):
         )
         self.assertEqual(grid.count(), 6)  # the two headings and the four cards, nothing else
 
-    def test_home_keeps_its_limit_cards_at_their_natural_height_with_the_spare_height_below(self):
-        # AID-055: the cards are not stretched to fill Home.
-        home = self.home_on_screen(self.styled_window(1040))
+    def test_cards_in_a_home_row_share_its_height_and_none_stretches_into_the_spare_height(self):
+        """AID-055, AID-058: a row is as tall as its tallest card's size hint and both its cards take that height, so
+        the 5-hour and weekly cards line up. The spare page height stays below the rows."""
+        window = self.styled_window(1040)
+        home = self.home_on_screen(window)
+        with mock.patch.object(window_module, "datetime", clock(ONE_READING_PER_ROW_NOW)):
+            window.show_refresh(ONE_READING_PER_ROW)
+        APP.processEvents()
         page = home.widget()
+        grid = page.layout()
         cards = page.findChildren(QFrame, "card")
 
-        for card in cards:
-            with self.subTest(card=card.accessibleName()):
-                self.assertEqual(card.height(), card.sizeHint().height())
+        for row in (1, 3):
+            with self.subTest(row=row):
+                in_row = [card for card in cards if grid.getItemPosition(grid.indexOf(card))[0] == row]
+                hints = [card.sizeHint().height() for card in in_row]
+                self.assertEqual(len(set(hints)), 2)  # the card with a reading is the taller one
+                self.assertEqual([card.height() for card in in_row], [max(hints)] * 2)
         lowest = max(card.geometry().bottom() for card in cards)
         self.assertGreater(page.height() - 1 - lowest, page.layout().contentsMargins().bottom())
 
     def test_each_limit_card_shows_its_own_agents_reading(self):
-        claude_resets, codex_resets = local(2026, 11, 13, 16, 55), local(2026, 11, 16, 9, 0)
-        refresh = REFRESH._replace(
-            limits={"five_hour": reading(claude_resets), "seven_day": None},
-            limit_file_state="found",
-            codex_limits={"five_hour": None, "seven_day": reading(codex_resets, 17, local(2026, 11, 13, 12, 7))},
-            codex_file_state="unreadable",
-        )
-        with mock.patch.object(window_module, "datetime", clock(local(2026, 11, 13, 14, 41))):
-            self.window.show_refresh(refresh)
+        with mock.patch.object(window_module, "datetime", clock(ONE_READING_PER_ROW_NOW)):
+            self.window.show_refresh(ONE_READING_PER_ROW)
 
         cards = {
             "Claude 5-hour usage": [

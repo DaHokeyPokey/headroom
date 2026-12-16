@@ -416,7 +416,9 @@ def home_page() -> tuple[QWidget, list[Show]]:
     """A row of 5-hour and weekly cards under "Claude", and one under "Codex" (D-066, D-085)."""
     page, grid = new_page()
     grid.setRowStretch(1, 0)
-    grid.setRowStretch(4, 1)  # AID-055: the cards keep their natural height, and the empty row below takes the rest
+    # AID-055, AID-058: cards in a row share its height, the tallest card's size hint. No card stretches into the
+    # spare page height: the empty row below takes it.
+    grid.setRowStretch(4, 1)
     shows = []
     for row, agent in ((0, "Claude"), (2, "Codex")):
         grid.addWidget(QLabel(agent, objectName="cardTitle"), row, 0, 1, 2)
