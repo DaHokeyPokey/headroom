@@ -1470,6 +1470,39 @@ class TrackedProjectsTest(unittest.TestCase):
         self.assertIn(NO_TOKENS, self.page_texts(2))
         self.assertEqual(self.token_total(), "\u2014")
 
+    def test_untracking_moves_the_graph_back_into_the_remaining_history_and_keeps_a_week_still_in_it(self):
+        # PR #31 review R4: the week stayed further back than any tracked token, empty, with Previous week off.
+        slices = [
+            slice_row(-22, project="D--a", cwd="D:\\a"),  # three weeks before the current window
+            slice_row(-1, project="D--a", cwd="D:\\a"),
+            slice_row(-1, project="D--b", cwd="D:\\b", total=20),  # the current window only
+        ]
+        by_project = [("D--a", "D:\\a", 20, 0, 0, 0, 20), ("D--b", "D:\\b", 20, 0, 0, 0, 20)]
+        self.window.show_tracked_projects(["D--a", "D--b"])
+        self.window.show_refresh(REFRESH._replace(by_slice=(ANCHOR, slices), by_day=[], by_project=by_project))
+        view = self.window.findChild(QChartView)
+        buttons = {button.accessibleName(): button for button in self.window.findChildren(QPushButton)}
+        back, forward = buttons["Previous week"], buttons["Next week"]
+        group = next(box for box in self.window.findChildren(QComboBox) if box.accessibleName() == "Group by")
+        group.setCurrentText("Project")
+        _, projects = self.picker()
+        for _ in range(3):
+            back.click()
+        three_back = week_title(ANCHOR - timedelta(days=7) * 4)
+
+        self.tick(projects, "D:\\b", False)  # A still has tokens in the week shown
+
+        self.assertIn(three_back, view.accessibleName())
+        self.assertEqual(self.lines(), ["D:\\a"])
+
+        self.tick(projects, "D:\\b")
+        self.tick(projects, "D:\\a", False)  # B has no tokens before the current window
+
+        self.assertIn(week_title(ANCHOR - timedelta(days=7)), view.accessibleName())
+        self.assertEqual(self.lines(), ["D:\\b"])
+        self.assertEqual((back.isEnabled(), forward.isEnabled()), (False, False))
+        self.assertEqual(group.currentText(), "Project")
+
     def test_the_keyboard_opens_the_picker_and_ticks_a_project(self):
         self.window.show_refresh(REFRESH)
         self.window.show()

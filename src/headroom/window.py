@@ -540,9 +540,11 @@ def week_card(tracked: set[str]) -> tuple[QFrame, Show]:
         draw()
 
     def show(refresh: Refresh | None, now: datetime) -> None:
-        nonlocal anchor, rows, note
+        nonlocal anchor, rows, note, weeks_back
         anchor, rows = refresh.by_slice if refresh else (now, [])  # before a refresh, the week ends now
         rows = [row for row in rows if row[4] in tracked]
+        # Untracking can take away the week shown: stay in the history left (PR #31 review R4).
+        weeks_back = min(weeks_back, oldest_week(rows))
         note = NO_TRACKED if nothing_tracked(refresh, tracked) else NO_WEEK_TOKENS
         draw()
 
