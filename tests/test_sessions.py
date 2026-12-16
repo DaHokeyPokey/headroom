@@ -1,9 +1,11 @@
 """Session parsing tests. Temporary folders and made-up session lines only."""
 
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from headroom import sessions
 from headroom.sessions import TokenRow
@@ -38,7 +40,7 @@ ROW = TokenRow(
     "unknown",
 )
 
-PI_CWD = "D:\\made\\up"  # Claude Code names this folder's project D--made-up
+PI_CWD = "D:\\made\\up"  # Claude Code names this folder D--made-up; its project key is d:\made\up
 
 
 def pi_header(session_id="pi-sess-1", cwd=PI_CWD):
@@ -64,7 +66,7 @@ def pi_message(entry_id="e1", role="assistant", model="made-up-model", thinking=
 
 # Pi's entry id and its timestamp as written are the key; the timestamp column is the same time in UTC (AID-013).
 PI_ROW = TokenRow(
-    "e1", "2026-11-11T12:00:00+02:00", "2026-11-11T10:00:00+00:00", "pi-sess-1", "D--made-up", "made-up-model",
+    "e1", "2026-11-11T12:00:00+02:00", "2026-11-11T10:00:00+00:00", "pi-sess-1", "d:\\made\\up", "made-up-model",
     1, 2, 3, 4, "pi", "high",
 )
 
@@ -299,6 +301,74 @@ class ReadTokenRowsTest(unittest.TestCase):
 
         self.assertIsNone(self.read(other, rel="D--made-up/sess-1.jsonl").cwd)
 
+    def test_rows_take_their_project_from_the_recorded_cwd_in_one_letter_case(self):
+        # D-077, AID-035: the key is the path Windows compares, so D:\work\app and D:\work-app, which Claude Code
+        # gives one folder name, are two projects, and one folder in any letter case is one.
+        for cwd, folder, key in (
+            ("D:\\work\\app", "D--work-app", "d:\\work\\app"),
+            ("D:\\work-app", "D--work-app", "d:\\work-app"),
+            ("d:/Work/APP", "d--Work-APP", "d:\\work\\app"),
+            # AID-041: Windows gave this folder's sessions a folder already named in another letter case.
+            ("D:\\work\\app", "d--Work-APP", "d:\\work\\app"),
+        ):
+            line = assistant()
+            line["cwd"] = cwd
+            with self.subTest(cwd=cwd):
+                result = self.read(line, rel=f"{folder}/sess-1.jsonl")
+
+                self.assertEqual(([row.project for row in result.rows], result.cwd), ([key], cwd))
+
+    def test_a_file_recording_two_matching_cwds_takes_its_project_from_the_first(self):
+        # PR #18 review 1 (T1): both paths flatten to D--work-app, so either could be the file's folder; the first line
+        # that records one decides, for every row, and recorded_cwd, which the worker groups files by, agrees.
+        app, work_app = assistant("msg_1", "req_1"), assistant("msg_2", "req_2")
+        app["cwd"], work_app["cwd"] = "D:\\work\\app", "D:\\work-app"
+        path = self.archive / "D--work-app" / "sess-1.jsonl"
+        for lines, cwd, key in (
+            ((app, work_app), "D:\\work\\app", "d:\\work\\app"),
+            ((work_app, app), "D:\\work-app", "d:\\work-app"),
+        ):
+            with self.subTest(first=cwd):
+                result = self.read(*lines, rel="D--work-app/sess-1.jsonl")
+
+                self.assertEqual(([row.project for row in result.rows], result.cwd), ([key, key], cwd))
+                self.assertEqual(sessions.recorded_cwd(self.archive, path, path.stat().st_size), cwd)
+
+    def test_recorded_cwd_reads_only_the_bytes_it_is_given(self):
+        # AID-037: the cwd a file had recorded when it was that size, so the worker can tell what an earlier read saw.
+        first = json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
+        self.read(first, assistant(), rel="D--made-up/sess-1.jsonl")
+        path = self.archive / "D--made-up" / "sess-1.jsonl"
+
+        for size, cwd in ((len(first), None), (len(first) + 20, None), (path.stat().st_size, "D:\\made\\up")):
+            with self.subTest(size=size):  # the second size cuts the cwd line off
+                self.assertEqual(sessions.recorded_cwd(self.archive, path, size), cwd)
+
+    def test_recorded_cwd_never_fetches_a_long_line_past_its_size(self):
+        # PR #18 review 1 (P2): a long line appended after the size read before is not read in full only to be cut off.
+        first = json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
+        long_line = assistant()
+        long_line["message"]["content"][0]["text"] = "x" * 4_000_000
+        self.read(first, long_line, rel="D--made-up/sess-1.jsonl")
+        path = self.archive / "D--made-up" / "sess-1.jsonl"
+        fetched = []
+
+        class CountedFile(io.FileIO):
+            """The file as the disk gives it, counting every byte fetched."""
+
+            def readinto(self, buffer):
+                count = super().readinto(buffer)
+                fetched.append(count or 0)
+                return count
+
+        def counted_open(file, mode):
+            return io.BufferedReader(CountedFile(file))
+
+        with mock.patch.object(sessions, "open", counted_open, create=True):
+            self.assertIsNone(sessions.recorded_cwd(self.archive, path, len(first)))
+
+        self.assertLessEqual(sum(fetched), len(first) + io.DEFAULT_BUFFER_SIZE)  # at most one buffer past the size
+
     def test_effort_comes_from_per_turn_effort_then_effort(self):
         # AID-012: both sit on each assistant entry; perTurnEffort wins, and a response with neither is "unknown".
         def with_effort(msg_id, **fields):
@@ -335,23 +405,38 @@ class ProjectNameTest(unittest.TestCase):
             self.assertEqual(sessions.project_folder_name(cwd), "D--work-App")
         self.assertEqual(sessions.project_name("d--work-App"), "D--work-App")
 
+    def test_a_project_key_drops_trailing_separators_and_keeps_roots(self):
+        # PR #18 review 1 (M1): Claude Code's D:\work\app and Pi's d:/WORK/app/ are one folder, so one key.
+        for cwds, key in (
+            (("D:\\work\\app", "d:/WORK/app/", "D:\\Work\\App\\\\"), "d:\\work\\app"),
+            (("D:\\", "d:/"), "d:\\"),
+            (("\\\\server\\share\\", "\\\\Server\\Share", "//server/share/"), "\\\\server\\share\\"),
+            # PR #18 review 2 (R2-L1): a bare drive means that drive's current folder, not its root.
+            (("D:", "d:"), "d:"),
+        ):
+            for cwd in cwds:
+                with self.subTest(cwd=cwd):
+                    self.assertEqual(sessions.project_key(cwd), key)
+        self.assertNotEqual(sessions.project_key("D:"), sessions.project_key("D:\\"))
+
     def test_names_without_a_drive_letter_are_unchanged(self):
         for name in ("D--work-app", "-home-me-app", "--server-share-app", "dd--app", "d-app"):
             with self.subTest(name=name):
                 self.assertEqual(sessions.project_name(name), name)
 
-    def test_a_lower_case_drive_letter_folder_gives_the_upper_case_project(self):
+    def test_a_file_without_a_recorded_cwd_takes_its_folder_name_with_an_upper_case_drive_letter(self):
+        # D-076: the worker then moves it to its folder's one recorded cwd, when every file recording one agrees.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "d--made-up" / "sess-1.jsonl"
         path.parent.mkdir()
         line = assistant()
-        line["cwd"] = "d:\\made\\up"
+        del line["cwd"]
         path.write_text(json.dumps(line) + "\n", encoding="utf-8")
 
         result = sessions.read_token_rows(Path(tmp.name), path)
 
-        self.assertEqual(([row.project for row in result.rows], result.cwd), (["D--made-up"], "d:\\made\\up"))
+        self.assertEqual(([row.project for row in result.rows], result.cwd), (["D--made-up"], None))
 
 
 class ReadPiRowsTest(unittest.TestCase):
@@ -401,7 +486,7 @@ class ReadPiRowsTest(unittest.TestCase):
 
         claude_rows = sessions.read_token_rows(claude.parents[1], claude).rows
 
-        self.assertEqual({r.project for r in claude_rows + self.read(pi_header(), pi_message()).rows}, {"D--made-up"})
+        self.assertEqual({r.project for r in claude_rows + self.read(pi_header(), pi_message()).rows}, {"d:\\made\\up"})
 
     def test_lines_without_tokens_are_skipped_and_not_counted(self):
         no_usage = pi_message("e2")
