@@ -1087,9 +1087,11 @@ class RefreshWorkerTest(unittest.TestCase):
             self.assertLogs(worker_module.log, "INFO") as logs,
         ):
             thread.start()
-            self.assertTrue(reading.wait(10))
-            window.chosen.emit("quit")  # queued behind the refresh in progress
-            stop_worker(self.worker, thread)
+            try:
+                self.assertTrue(reading.wait(10))
+                window.chosen.emit("quit")  # queued behind the refresh in progress
+            finally:  # also when the read never started, so no thread is left running
+                stop_worker(self.worker, thread)
 
         self.assertTrue(thread.isFinished())
         self.assertEqual(len(reads), 1)
