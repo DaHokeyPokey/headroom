@@ -5,11 +5,11 @@
 
 # Headroom
 
-Headroom is a personal Windows desktop app for tracking Claude usage. It shows 5-hour and weekly limit usage and Claude Code and Pi Agent token counts, in total and per project, and keeps a local archive of both tools' sessions.
+Headroom is a personal Windows desktop app for tracking Claude usage. It shows Claude's and Codex's 5-hour and weekly limit usage and Claude Code and Pi Agent token counts, in total and per project, and keeps a local archive of both tools' sessions.
 
 ## Status
 
-Early development. The Home, Limits, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its Claude Code token totals match a separate count. Pi Agent's totals, harness, and effort are not yet checked on real data. Version 0.1.0, released before the app was named Headroom, is on the [Releases page](https://github.com/DaHokeyPokey/headroom/releases).
+Early development. The Home, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its Claude Code token totals match a separate count. Pi Agent's totals, harness, and effort are not yet checked on real data. Version 0.1.0, released before the app was named Headroom, is on the [Releases page](https://github.com/DaHokeyPokey/headroom/releases).
 
 ## Requirements
 
@@ -39,7 +39,7 @@ This writes `dist\Headroom.exe`, a single file that runs without Python or uv in
 
 ## Project layout
 
-- `src/headroom/window.py`: main window, the four pages, and how numbers, times, and empty states are shown
+- `src/headroom/window.py`: main window, the three pages, and how numbers, times, and empty states are shown
 - `src/headroom/style.qss`: colors, fonts, and rounded corners. Qt Charts ignores it, so the Tokens graph's colors are in `window.py`
 - `src/headroom/headroom.ico`: the app icon for the window, the taskbar, and the .exe, made from `assets/headroom-icon.svg`
 - `src/headroom/paths.py`: where session files and app data live, and the link check
@@ -65,11 +65,15 @@ The tests for `pi/codex-limit-file.js` run it under Node with a temporary home f
 
 ## Codex limits from Pi
 
-Each Codex reply carries its 5-hour limit, its weekly limit, or both, and Pi Agent 1.10 or newer hands them to extensions. To let Headroom see them, copy `pi/codex-limit-file.js` from this repository into `~/.pi/agent/extensions/` and restart Pi. It needs no other plugin. The extension only listens: when a Codex reply brings new numbers, it saves them to `~/.pi/agent/codex-limit-last.json`, and Headroom reads that file on every refresh and stores the readings next to Claude's. The extension makes no network calls and never reads Pi's login, `auth.json`, your email, or your plan. The Codex numbers update only while you use Codex in Pi. Headroom keeps the last good reading for each window, so a reply that carries only one window leaves the other as it was, and between Codex sessions both stay at their last values. Headroom stores the Codex readings but does not show them yet.
+Each Codex reply carries its 5-hour limit, its weekly limit, or both, and Pi Agent 1.10 or newer hands them to extensions. To let Headroom see them, copy `pi/codex-limit-file.js` from this repository into `~/.pi/agent/extensions/` and restart Pi. It needs no other plugin. The extension only listens: when a Codex reply brings new numbers, it saves them to `~/.pi/agent/codex-limit-last.json`, and Headroom reads that file on every refresh and stores the readings next to Claude's. The extension makes no network calls and never reads Pi's login, `auth.json`, your email, or your plan. The Codex numbers update only while you use Codex in Pi. Headroom keeps the last good reading for each window, so a reply that carries only one window leaves the other as it was, and between Codex sessions both stay at their last values. Home shows them in its Codex row.
+
+## Home page
+
+Home shows two rows of limit cards, Claude and Codex, each with a 5-hour card and a weekly card, then the all-time token totals and the three projects with the most tokens. Each limit card shows the percent used and its bar, when the limit resets and how long until then, and when the reading was last updated. Claude's cards read `statusline-last.json` and Codex's read `codex-limit-last.json`; a card says when its file is not found or can't be read, and keeps its last reading. Before the first reading, a card says how to get one. When a reset time passes with no new reading, the card keeps the last reading and its time and says when the limit reset. On a screen too short for all of Home, Home scrolls.
 
 ## Tokens page
 
-The Tokens page shows the all-time token totals and a line graph of tokens per day across one weekly limit window: the 7 days ending at Claude's weekly limit reset, so it lines up with the Weekly usage card. Each day is the 24 hours that start at the reset's time of day, and its total counts input, output, cache read, and cache write tokens, like the total card. Group by draws one line per model and effort (the default), per harness (Claude Code or Pi), or per project, with the largest total first. Previous week and Next week step one week at a time, back to the week of the first token and forward to the current window. Before the app has a weekly limit reading, the graph shows the 7 days ending now. When the last weekly reset has passed with no new reading, the graph moves it forward by whole weeks. When an archive refresh fails, the graph keeps its last good week. In both cases its week can differ from the Weekly usage card.
+The Tokens page shows the all-time token totals and a line graph of tokens per day across one weekly limit window: the 7 days ending at Claude's weekly limit reset, so it lines up with Claude's weekly card on Home. Each day is the 24 hours that start at the reset's time of day, and its total counts input, output, cache read, and cache write tokens, like the total card. Group by draws one line per model and effort (the default), per harness (Claude Code or Pi), or per project, with the largest total first. Previous week and Next week step one week at a time, back to the week of the first token and forward to the current window. Before the app has a weekly limit reading, the graph shows the 7 days ending now. When the last weekly reset has passed with no new reading, the graph moves it forward by whole weeks. When an archive refresh fails, the graph keeps its last good week. In both cases its week can differ from Claude's weekly card.
 
 ## Projects page
 
@@ -81,7 +85,7 @@ A Claude Code session file with no such working folder still counts, whether its
 
 ## Keyboard
 
-Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch tabs. On the Tokens page, press Tab again to reach Group by, where the Up and Down arrow keys change the grouping, then the week buttons, which Space presses, then the graph, whose name gives its week and grouping. On the Projects page, press Tab again to reach Model, Effort, and Harness, where the Up and Down arrow keys change the filter, then the table, where the Up and Down arrow keys move through its rows. Right opens a project into its days and Left closes it, Enter does either, and Left on a day goes back to its project. A mouse click clears the focus outline.
+Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch between Home, Tokens, and Projects. On Home, press Tab again to reach the page, where the Up and Down arrow keys and Page Up and Page Down scroll it. On the Tokens page, press Tab again to reach Group by, where the Up and Down arrow keys change the grouping, then the week buttons, which Space presses, then the graph, whose name gives its week and grouping. On the Projects page, press Tab again to reach Model, Effort, and Harness, where the Up and Down arrow keys change the filter, then the table, where the Up and Down arrow keys move through its rows. Right opens a project into its days and Left closes it, Enter does either, and Left on a day goes back to its project. A mouse click clears the focus outline.
 
 ## Privacy
 

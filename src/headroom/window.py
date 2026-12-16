@@ -5,8 +5,8 @@ from itertools import zip_longest
 from pathlib import PureWindowsPath
 
 from PySide6.QtCharts import QBarCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, Slot
-from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QSignalBlocker, QSize, Qt, Slot
+from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTabWidget,
     QTreeWidget,
@@ -32,17 +33,14 @@ from headroom.worker import Refresh
 NO_TOKENS = "No token data yet"
 NO_MATCH = "No tokens match these filters"
 NO_LIMITS = "No limit data yet — send a message in Claude Code"
+NO_CODEX_LIMITS = "No limit data yet — use a Codex model in Pi"
 FAILED = "The last refresh failed. Trying again in a minute."
 COPY_FAILED = (
     "Some session files could not be copied from Claude Code or Pi, so token totals may be behind. "
     "Details are in headroom.log."
 )
-FILE_LINES = {
-    "missing": "statusline-last.json not found",
-    "refused": "statusline-last.json can't be read",
-    "unreadable": "statusline-last.json can't be read",
-}
-DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")  # fixed, so the text never follows the system locale
+LIMIT_FILES = {"Claude": ("statusline-last.json", NO_LIMITS), "Codex": ("codex-limit-last.json", NO_CODEX_LIMITS)}
+FILE_PROBLEMS = {"missing": "not found", "refused": "can't be read", "unreadable": "can't be read"}  # D-031
 COLUMNS = ("Input", "Output", "Cache write", "Cache read", "Total")  # the store's order for its five sums
 HOME_ROWS = (("Input", 0), ("Output", 1), ("Cache read", 3), ("Cache write", 2))  # label, index into the sums
 NO_WEEK_TOKENS = "No tokens in this week"
@@ -76,28 +74,26 @@ def stamp(moment: datetime) -> str:
     return f"Last Updated: {moment.astimezone():%H:%M (%Y-%m-%d)}"
 
 
-def reset_note(window: str, resets_at: datetime, now: datetime, detailed: bool = False) -> str:
+def reset_note(resets_at: datetime, now: datetime) -> str:
     at = resets_at.astimezone()
     if resets_at <= now:
         return f"Reset at {at:%H:%M}, no reading since"  # D-031
     days, minutes = divmod(int((resets_at - now).total_seconds()) // 60, 24 * 60)
     hours, minutes = divmod(minutes, 60)
     wait = f"{days}d {hours}h" if days else f"{hours}h {minutes}m"
-    if detailed:
-        return f"Resets {at:%H:%M (%Y-%m-%d)}, in {wait}"
-    return f"Resets in {wait}" if window == "five_hour" else f"Resets {DAYS[at.weekday()]} {at:%H:%M}"
+    return f"Resets {at:%H:%M (%Y-%m-%d)}, in {wait}"
 
 
 def limit_view(
-    window: str, reading: LimitReading | None, file_state: str, now: datetime, detailed: bool = False
+    agent: str, reading: LimitReading | None, file_state: str, now: datetime
 ) -> tuple[str, int, str, str, str]:
-    """Value, bar percent, note, status-file line, and stamp for one limit card (D-030, D-031)."""
-    file_line = FILE_LINES.get(file_state, "")
+    """Value, bar percent, note, limit-file line, and stamp for one of an agent's limit cards (D-030, D-031)."""
+    file_name, no_data = LIMIT_FILES[agent]
+    file_line = f"{file_name} {FILE_PROBLEMS[file_state]}" if file_state in FILE_PROBLEMS else ""
     if reading is None:
-        return "—", 0, NO_LIMITS, file_line, ""
+        return "—", 0, no_data, file_line, ""
     percent = round(reading.used_percentage)
-    note = reset_note(window, reading.resets_at, now, detailed)
-    return f"{percent}%", percent, note, file_line, stamp(reading.updated_at)
+    return f"{percent}%", percent, reset_note(reading.resets_at, now), file_line, stamp(reading.updated_at)
 
 
 def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> str:
@@ -232,18 +228,25 @@ def add_rows(layout: QVBoxLayout, names: list[str]) -> list[tuple[QLabel, QLabel
 BAR_NAMES = {"five_hour": "fiveHourBar", "seven_day": "weeklyBar"}  # style.qss colors each like its logo ring
 
 
-def limit_card(title: str, window: str, detailed: bool = False) -> tuple[QFrame, Show]:
+def limit_card(agent: str, title: str, window: str) -> tuple[QFrame, Show]:
+    name = f"{agent} {title.lower()}"  # "Codex weekly usage": the agent is in the row's heading, not the title
     card, layout = new_card(title)
+    card.setAccessibleName(name)
     value = QLabel(objectName="bigValue")
-    bar = QProgressBar(textVisible=False, accessibleName=f"{title}, percent used", objectName=BAR_NAMES[window])
+    bar = QProgressBar(textVisible=False, accessibleName=f"{name}, percent used", objectName=BAR_NAMES[window])
     note, file_line = QLabel(objectName="muted"), QLabel(objectName="muted")
     for widget in (value, bar, note, file_line):
         layout.addWidget(widget)
     updated = add_updated(layout)
 
     def show(refresh: Refresh | None, now: datetime) -> None:
-        reading, state = (refresh.limits[window], refresh.limit_file_state) if refresh else (None, "")
-        texts = limit_view(window, reading, state, now, detailed)
+        if refresh is None:
+            readings, state = {}, ""
+        elif agent == "Claude":
+            readings, state = refresh.limits, refresh.limit_file_state
+        else:
+            readings, state = refresh.codex_limits, refresh.codex_file_state
+        texts = limit_view(agent, readings.get(window), state, now)
         value.setText(texts[0])
         bar.setValue(texts[1])
         note.setText(texts[2])
@@ -382,25 +385,40 @@ def new_page() -> tuple[QWidget, QGridLayout]:
     return page, grid
 
 
+class HomeArea(QScrollArea):
+    """Home's scroll area. Only its height scrolls: its page's minimum width is still the window's (AID-050)."""
+
+    def minimumSizeHint(self) -> QSize:
+        width = self.widget().minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width()
+        return QSize(width + 2 * self.frameWidth(), super().minimumSizeHint().height())
+
+
 def home_page() -> tuple[QWidget, list[Show]]:
+    """A row of 5-hour and weekly cards under "Claude", one under "Codex", then the token cards (D-066)."""
     page, grid = new_page()
-    cards = [
-        limit_card("5-hour usage", "five_hour"),
-        limit_card("Weekly usage", "seven_day"),
-        token_card(),
-        top_projects_card(),
-    ]
-    for index, (card, _) in enumerate(cards):
-        grid.addWidget(card, index // 2, index % 2)
-    return page, [show for _, show in cards]
-
-
-def limits_page() -> tuple[QWidget, list[Show]]:
-    page, grid = new_page()
-    cards = [limit_card("5-hour usage", "five_hour", True), limit_card("Weekly usage", "seven_day", True)]
-    for column, (card, _) in enumerate(cards):
-        grid.addWidget(card, 0, column)
-    return page, [show for _, show in cards]
+    grid.setRowStretch(1, 0)
+    grid.setRowStretch(4, 1)  # the token cards take any spare height, so both limit rows stay alike
+    shows = []
+    for row, agent in ((0, "Claude"), (2, "Codex")):
+        grid.addWidget(QLabel(agent, objectName="cardTitle"), row, 0, 1, 2)
+        for column, (title, window) in enumerate((("5-hour usage", "five_hour"), ("Weekly usage", "seven_day"))):
+            card, show = limit_card(agent, title, window)
+            grid.addWidget(card, row + 1, column)
+            shows.append(show)
+    for column, (card, show) in enumerate((token_card(), top_projects_card())):
+        grid.addWidget(card, 4, column)
+        shows.append(show)
+    # AID-045: a short screen scrolls Home rather than cutting off its token cards. With no frame or fill, the
+    # window's background shows through as before. Tab reaches it so the keys can scroll it, but a click does not
+    # focus it, so clicks still reach MainWindow and clear the focus (AID-050).
+    scroll = HomeArea(
+        widgetResizable=True, frameShape=QFrame.Shape.NoFrame, focusPolicy=Qt.FocusPolicy.TabFocus,
+        horizontalScrollBarPolicy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff, accessibleName="Home", objectName="home",
+    )
+    scroll.setWidget(page)
+    scroll.viewport().setAutoFillBackground(False)
+    page.setAutoFillBackground(False)  # setWidget turns it on
+    return scroll, shows
 
 
 def week_card() -> tuple[QFrame, Show]:
@@ -566,7 +584,8 @@ class MainWindow(QMainWindow):
         # The error type is already in the log; the screen gets a safe message only. The last good data is drawn
         # again, so its numbers and stamps stay while time-based text such as a reset countdown moves on.
         self._draw(self._last)
-        set_text(self._banner, banner_text(self._last.format_problems if self._last else 0, True))
+        problems, copy_failures = (self._last.format_problems, self._last.copy_failures) if self._last else (0, 0)
+        set_text(self._banner, banner_text(problems, True, copy_failures))
 
     def _draw(self, refresh: Refresh | None) -> None:
         now = datetime.now(UTC)
@@ -574,10 +593,28 @@ class MainWindow(QMainWindow):
             show(refresh, now)
 
 
+def frame_fit(free: QRect, frame: QRect, size: QSize) -> tuple[QPoint, QSize]:
+    """Where a window's frame goes and its inside size, so the whole frame, title bar included, lies in the screen's
+    free area (AID-050). A frame that fits keeps its place and size."""
+    margins = frame.size() - size
+    size = size.boundedTo(free.size() - margins)
+    outside = size + margins
+    x = max(free.left(), min(frame.left(), free.left() + free.width() - outside.width()))
+    y = max(free.top(), min(frame.top(), free.top() + free.height() - outside.height()))
+    return QPoint(x, y), size
+
+
+def fit_to_screen(window: QWidget) -> None:
+    """Call once the window is shown, when its frame is known."""
+    position, size = frame_fit(window.screen().availableGeometry(), window.frameGeometry(), window.size())
+    window.resize(size)
+    window.move(position)
+
+
 def build_main_window() -> MainWindow:
     tabs = QTabWidget(documentMode=True)
     shows = []
-    pages = (("Home", home_page), ("Limits", limits_page), ("Tokens", tokens_page), ("Projects", projects_page))
+    pages = (("Home", home_page), ("Tokens", tokens_page), ("Projects", projects_page))
     for name, build in pages:
         page, page_shows = build()
         tabs.addTab(page, name)
@@ -594,7 +631,8 @@ def build_main_window() -> MainWindow:
     window = MainWindow(banner, shows)
     window.setWindowTitle("Headroom")
     window.setCentralWidget(central)
-    window.resize(920, 640)
+    # What Home's two rows of limit cards need in Segoe UI with style.qss, within the screen's free area (AID-045).
+    window.resize(QSize(920, 780).boundedTo(QGuiApplication.primaryScreen().availableGeometry().size()))
     now = datetime.now(UTC)
     for show in shows:
         show(None, now)  # the no-data state until the first refresh arrives
