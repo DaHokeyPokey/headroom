@@ -152,6 +152,16 @@ def reading(
     return LimitReading(updated_at=updated_at, used_percentage=percent, resets_at=resets_at)
 
 
+# A reading with its update stamp on one card in each row of Home, and no reading on the other.
+ONE_READING_PER_ROW = REFRESH._replace(
+    limits={"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": None},
+    limit_file_state="found",
+    codex_limits={"five_hour": None, "seven_day": reading(local(2026, 11, 16, 9, 0), 17, local(2026, 11, 13, 12, 7))},
+    codex_file_state="unreadable",
+)
+ONE_READING_PER_ROW_NOW = local(2026, 11, 13, 14, 41)  # before either reset
+
+
 class FormatTest(unittest.TestCase):
     def test_compact_numbers(self):
         cases = {
@@ -187,9 +197,7 @@ class FormatTest(unittest.TestCase):
 
     def test_project_labels(self):
         self.assertEqual(project_label("D--made-up", "D:\\made\\up"), "D:\\made\\up")
-        self.assertEqual(project_label("D--made-up", "D:\\made\\up", short=True), "up")
         self.assertEqual(project_label("D--made-up", None), "D--made-up")
-        self.assertEqual(project_label("D--made-up", None, short=True), "D--made-up")
 
     def test_filter_labels_never_read_alike_or_as_the_wildcard(self):
         # PR #16 review 2: quoted CSV style when a value could read as All or as such a quoted value.
@@ -296,6 +304,15 @@ class WeekTest(unittest.TestCase):
                 self.assertEqual(axis_unit(top), unit)
 
 
+# The fullest Home: readings in both rows, a file line and a stamp on every limit card (both limit files are
+# missing), and a two-line banner.
+FULLEST_HOME = REFRESH._replace(
+    limits={"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": reading(local(2026, 11, 16, 9))},
+    codex_limits={"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": reading(local(2026, 11, 16, 9))},
+    copy_failures=1,
+)
+
+
 @unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
 class MainWindowTest(unittest.TestCase):
     def setUp(self):
@@ -370,44 +387,89 @@ class MainWindowTest(unittest.TestCase):
         self.assertTrue(free.contains(widget.frameGeometry()), widget.frameGeometry())
         self.assertEqual(widget.size(), QSize(300, 300))
 
-    def test_the_default_height_holds_home_in_the_app_style(self):
-        # Offscreen fonts are not Segoe UI and run wide, so only the height is compared. Home scrolls (AID-045), so
-        # the window's own minimum no longer holds Home's height: Home's content must fit with no scrolling instead.
+    def test_the_default_height_holds_every_page_in_the_app_style(self):
+        # AID-055: the smallest height that holds every page with no scrolling, but not below the 640 from before
+        # AID-045. Offscreen fonts are not Segoe UI and run wide, so only the height is compared. Home scrolls
+        # (AID-045), so the window's own minimum does not hold Home's height: Home's content must fit instead.
         window = self.styled_window(1040)
         home = self.home_on_screen(window)
 
-        self.assertEqual(window.height(), 780)
+        self.assertEqual(window.height(), 640)
         self.assertGreaterEqual(home.viewport().height(), home.widget().minimumSizeHint().height())
         self.assertEqual(home.widget().height(), home.viewport().height())  # the page fills Home, as before
+        tabs = window.findChild(QTabWidget)
+        for index in (1, 2):  # Tokens and Projects do not scroll: the window's minimum holds them
+            with self.subTest(page=tabs.tabText(index)):
+                tabs.setCurrentIndex(index)
+                APP.processEvents()
+                self.assertGreaterEqual(tabs.widget(index).height(), tabs.widget(index).minimumSizeHint().height())
 
-    def short_full_home(self):
-        """A 680 px free area and the fullest Home: readings in both rows, a file line and a stamp on every limit
-        card (both limit files are missing), token data, and a two-line banner. Returns the window and Home's scroll
-        area, on screen."""
-        window = self.styled_window(680)
-        limits = {"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": reading(local(2026, 11, 16, 9))}
-        window.show_refresh(REFRESH._replace(limits=limits, codex_limits=limits, copy_failures=1))
+    def short_full_home(self, client_height: int = 680):
+        """The fullest Home in a window no higher inside than client_height, 680 px unless given. The free area that
+        bounds the window's size leaves out the title bar and borders, which offscreen windows barely have. Returns
+        the window and Home's scroll area, on screen."""
+        window = self.styled_window(client_height)
+        window.show_refresh(FULLEST_HOME)
         return window, self.home_on_screen(window)
 
-    def test_home_scrolls_on_a_short_screen_so_its_bottom_cards_stay_in_reach(self):
+    def test_home_scrolls_in_a_short_window_so_its_bottom_cards_stay_in_reach(self):
         # PR #19 review 1 (AID-045): at 150% on a 1080p screen, the fixed 920x780 window cut off Home's token cards.
-        window, home = self.short_full_home()
+        # With only its limit cards (D-085), the fullest Home fits a 680 px client height, and a 560 px one scrolls.
+        # These are client heights: test_a_short_work_area_holds_the_whole_frame_and_every_page fits the frame.
+        for client, scrolls in ((680, False), (560, True)):
+            with self.subTest(client_height=client):
+                window, home = self.short_full_home(client)
 
-        self.assertLessEqual(window.height(), 680)
-        self.assertIsInstance(home, QScrollArea)
-        self.assertEqual(home.frameShape(), QFrame.Shape.NoFrame)
-        # The page keeps the window's background: the scroll area paints none of its own.
-        corner = home.viewport().mapTo(window, home.viewport().rect().topLeft())  # in the page's margin
-        self.assertEqual(window.grab().toImage().pixelColor(corner.x() + 5, corner.y() + 5).name(), "#111318")
-        home.verticalScrollBar().setValue(home.verticalScrollBar().maximum())
-        for name in ("Token totals", "Top projects"):
-            with self.subTest(card=name):
-                card = next(frame for frame in home.findChildren(QFrame, "card") if frame.accessibleName() == name)
+                self.assertLessEqual(window.height(), client)
+                self.assertEqual(home.verticalScrollBar().isVisible(), scrolls)
+                self.assertIsInstance(home, QScrollArea)
+                self.assertEqual(home.frameShape(), QFrame.Shape.NoFrame)
+                # The page keeps the window's background: the scroll area paints none of its own.
+                corner = home.viewport().mapTo(window, home.viewport().rect().topLeft())  # in the page's margin
+                self.assertEqual(window.grab().toImage().pixelColor(corner.x() + 5, corner.y() + 5).name(), "#111318")
+                home.verticalScrollBar().setValue(home.verticalScrollBar().maximum())
+                for name in ("Codex 5-hour usage", "Codex weekly usage"):  # Home's bottom row
+                    card = next(frame for frame in home.findChildren(QFrame, "card") if frame.accessibleName() == name)
+                    bottom = card.mapTo(home.viewport(), card.rect().bottomLeft()).y()
+                    self.assertLess(bottom, home.viewport().height(), name)
+
+    def test_a_short_work_area_holds_the_whole_frame_and_every_page(self):
+        # PR #25 review 1: as __main__.py does, show the window, then fit it, then the fullest refresh arrives. The
+        # work area is 1080p at 150% less the taskbar. The frame is 8 px wider and 39 px taller than the inside, as in
+        # test_the_whole_frame_fits_the_screens_free_area, and starts where move() puts it. The work area is wide,
+        # since offscreen fonts run wide: only the height is fitted.
+        free = QRect(0, 0, 1920, 672)
+        window = self.styled_window(free.height())
+        home = self.home_on_screen(window)
+        tabs = window.findChild(QTabWidget)
+
+        def frame() -> QRect:
+            return QRect(window.pos(), window.size() + QSize(8, 39))
+
+        with mock.patch.object(window, "screen") as screen, mock.patch.object(window, "frameGeometry", frame):
+            screen.return_value.availableGeometry.return_value = free
+            fit_to_screen(window)
+            window.show_refresh(FULLEST_HOME)
+            APP.processEvents()
+
+            self.assertTrue(free.contains(window.frameGeometry()), window.frameGeometry())
+            home.verticalScrollBar().setValue(home.verticalScrollBar().maximum())
+            for name in ("Codex 5-hour usage", "Codex weekly usage"):  # Home's bottom row
+                card = next(card for card in home.findChildren(QFrame, "card") if card.accessibleName() == name)
                 self.assertLess(card.mapTo(home.viewport(), card.rect().bottomLeft()).y(), home.viewport().height())
+            # A page lays out its new data only once shown, so Tokens can raise the window's minimum then.
+            for index in (1, 2):  # Tokens and Projects do not scroll: they must fit
+                with self.subTest(page=tabs.tabText(index)):
+                    tabs.setCurrentIndex(index)
+                    APP.processEvents()
+                    page = tabs.widget(index)
+                    self.assertGreaterEqual(page.height(), page.minimumSizeHint().height())
+            APP.processEvents()
+            self.assertTrue(free.contains(window.frameGeometry()), window.frameGeometry())
 
     def test_home_never_scrolls_sideways_and_its_cards_still_set_the_minimum_width(self):
         # AID-050: as before AID-045, Home's cards set the window's minimum width, with room for the scroll bar.
-        window, home = self.short_full_home()
+        window, home = self.short_full_home(560)  # a client height short enough to scroll
         page = home.widget()
 
         def narrowest() -> int:
@@ -425,7 +487,7 @@ class MainWindowTest(unittest.TestCase):
 
     def test_tab_reaches_home_whose_keys_scroll_it_and_a_click_clears_the_focus(self):
         # AID-050: like the graph and the table, Home is a Tab stop after the tab bar, with the same focus border.
-        window, home = self.short_full_home()
+        window, home = self.short_full_home(560)  # a client height short enough to scroll
         window.activateWindow()
         self.assertTrue(QTest.qWaitForWindowActive(window))
         edge = home.mapTo(window, QPoint(0, home.height() // 2))  # on Home's left border
@@ -450,7 +512,8 @@ class MainWindowTest(unittest.TestCase):
         self.assertIs(APP.focusWidget(), window)
         self.assertEqual(border(), "#111318")
 
-    def test_home_has_a_claude_and_a_codex_row_of_limit_cards_then_the_token_cards(self):
+    def test_home_has_only_a_claude_and_a_codex_row_of_limit_cards(self):
+        # D-085: the token totals are on the Tokens page and every project is on the Projects page.
         home = self.window.findChild(QTabWidget).widget(0).widget()  # the page inside Home's scroll area
         grid = home.layout()
 
@@ -468,21 +531,34 @@ class MainWindowTest(unittest.TestCase):
                 "Claude weekly usage": (1, 1),
                 "Codex 5-hour usage": (3, 0),
                 "Codex weekly usage": (3, 1),
-                "Token totals": (4, 0),
-                "Top projects": (4, 1),
             },
         )
+        self.assertEqual(grid.count(), 6)  # the two headings and the four cards, nothing else
+
+    def test_cards_in_a_home_row_share_its_height_and_none_stretches_into_the_spare_height(self):
+        """AID-055, AID-058: a row is as tall as its tallest card's size hint and both its cards take that height, so
+        the 5-hour and weekly cards line up. The spare page height stays below the rows."""
+        window = self.styled_window(1040)
+        home = self.home_on_screen(window)
+        with mock.patch.object(window_module, "datetime", clock(ONE_READING_PER_ROW_NOW)):
+            window.show_refresh(ONE_READING_PER_ROW)
+        APP.processEvents()
+        page = home.widget()
+        grid = page.layout()
+        cards = page.findChildren(QFrame, "card")
+
+        for row in (1, 3):
+            with self.subTest(row=row):
+                in_row = [card for card in cards if grid.getItemPosition(grid.indexOf(card))[0] == row]
+                hints = [card.sizeHint().height() for card in in_row]
+                self.assertEqual(len(set(hints)), 2)  # the card with a reading is the taller one
+                self.assertEqual([card.height() for card in in_row], [max(hints)] * 2)
+        lowest = max(card.geometry().bottom() for card in cards)
+        self.assertGreater(page.height() - 1 - lowest, page.layout().contentsMargins().bottom())
 
     def test_each_limit_card_shows_its_own_agents_reading(self):
-        claude_resets, codex_resets = local(2026, 11, 13, 16, 55), local(2026, 11, 16, 9, 0)
-        refresh = REFRESH._replace(
-            limits={"five_hour": reading(claude_resets), "seven_day": None},
-            limit_file_state="found",
-            codex_limits={"five_hour": None, "seven_day": reading(codex_resets, 17, local(2026, 11, 13, 12, 7))},
-            codex_file_state="unreadable",
-        )
-        with mock.patch.object(window_module, "datetime", clock(local(2026, 11, 13, 14, 41))):
-            self.window.show_refresh(refresh)
+        with mock.patch.object(window_module, "datetime", clock(ONE_READING_PER_ROW_NOW)):
+            self.window.show_refresh(ONE_READING_PER_ROW)
 
         cards = {
             "Claude 5-hour usage": [
@@ -709,15 +785,15 @@ class MainWindowTest(unittest.TestCase):
         self.window.show_refresh(REFRESH)
 
         cards = [frame for frame in self.window.findChildren(QFrame) if frame.accessibleName() == "Token totals"]
-        self.assertEqual(len(cards), 2)  # Home and Tokens
-        for card in cards:
-            self.assertEqual([label.text() for label in card.findChildren(QLabel, "bigValue")], ["22.4M"])
+        self.assertEqual(len(cards), 1)  # D-085: on the Tokens page only, not on Home
+        self.assertTrue(self.window.findChild(QTabWidget).widget(1).isAncestorOf(cards[0]))
+        self.assertEqual([label.text() for label in cards[0].findChildren(QLabel, "bigValue")], ["22.4M"])
 
     def test_a_refresh_fills_every_page(self):
         self.window.show_refresh(REFRESH)
         texts = self.texts()
         # Input, output, cache read, and cache write, from store order (input, output, cache write, cache read).
-        for text in ("22.4M", "1.2M", "384K", "18.6M", "2.2M", "Last Updated: 14:35 (2026-11-13)", "up", NOT_FOUND):
+        for text in ("22.4M", "1.2M", "384K", "18.6M", "2.2M", "Last Updated: 14:35 (2026-11-13)", NOT_FOUND):
             self.assertIn(text, texts)
         self.assertNotIn(NO_TOKENS, texts)
         self.assertIn(banner_text(2, False), texts)
@@ -735,22 +811,6 @@ class MainWindowTest(unittest.TestCase):
         self.window.show_failure("OSError")
         self.assertIn(banner_text(2, True), self.texts())
         self.assertIn("22.4M", self.texts())  # the last data stays
-
-    def test_a_long_project_name_does_not_widen_the_window(self):
-        # PR #3 review: a valid 133-character folder name grew the window past 2,000 pixels. Measured on the card
-        # that holds the name: offscreen, the window's own minimum is set by other pages and their fonts.
-        card = next(frame for frame in self.window.findChildren(QFrame) if frame.accessibleName() == "Top projects")
-        self.window.show()
-        self.addCleanup(self.window.close)
-        self.window.show_refresh(REFRESH)
-        APP.processEvents()
-        usual = card.minimumSizeHint().width()
-        name = "D--" + "x" * 130
-        self.window.show_refresh(REFRESH._replace(by_project=[(name, None, 1, 0, 0, 0, 1)]))
-        APP.processEvents()
-
-        self.assertEqual(card.minimumSizeHint().width(), usual)
-        self.assertIn(name, {label.toolTip() for label in self.window.findChildren(QLabel)})
 
     def test_a_project_opens_into_its_days_newest_first_and_they_add_up_to_it(self):
         rows = [
@@ -972,7 +1032,7 @@ class MainWindowTest(unittest.TestCase):
     def test_history_with_only_rows_without_tokens_says_there_is_no_token_data(self):
         self.window.show_refresh(REFRESH._replace(by_day=[day_row(15, counts=(0, 0, 0, 0))]))
 
-        texts = self.texts()  # the Home cards have tokens, from by_project
+        texts = self.texts()  # the Tokens card still has data, from by_project
         self.assertIn(NO_TOKENS, texts)
         self.assertNotIn(NO_MATCH, texts)
         self.assertTrue(self.tree().isHidden())
