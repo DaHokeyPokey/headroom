@@ -9,7 +9,8 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
 
 from PySide6.QtCharts import QChartView
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,10 +20,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
+    QWidget,
 )
 
 from headroom import window as window_module
@@ -39,6 +42,8 @@ from headroom.window import (
     compact,
     day_label,
     filter_label,
+    fit_to_screen,
+    frame_fit,
     limit_view,
     oldest_week,
     project_label,
@@ -313,17 +318,135 @@ class MainWindowTest(unittest.TestCase):
         tabs = self.window.findChild(QTabWidget)
         self.assertEqual([tabs.tabText(index) for index in range(tabs.count())], ["Home", "Tokens", "Projects"])
 
-    def test_the_default_height_holds_home_in_the_app_style(self):
-        # Offscreen fonts are not Segoe UI and run wide, so only the height is compared.
+    def styled_window(self, available_height: int):
+        """A window built in the app style for a primary screen whose free area is this high, and wide enough."""
         APP.setStyleSheet(Path(window_module.__file__).with_name("style.qss").read_text(encoding="utf-8"))
         self.addCleanup(APP.setStyleSheet, "")
-        window = build_main_window()
+        with mock.patch.object(QGuiApplication, "primaryScreen") as screen:
+            screen.return_value.availableGeometry.return_value = QRect(0, 0, 1920, available_height)
+            window = build_main_window()
         self.addCleanup(window.deleteLater)
+        return window
 
-        self.assertGreaterEqual(window.height(), window.minimumSizeHint().height())
+    def home_on_screen(self, window):
+        """Show the window offscreen and lay it out. Returns Home's scroll area."""
+        window.show()
+        self.addCleanup(window.close)
+        APP.processEvents()
+        return window.findChild(QTabWidget).widget(0)
+
+    def test_the_whole_frame_fits_the_screens_free_area(self):
+        # AID-050: the title bar and borders come on top of the window's size, so the frame itself is fitted.
+        free = QRect(0, 0, 1280, 672)  # 1080p at 150%, less the taskbar
+        cases = [
+            # A frame 8 px wider and 39 px taller than the inside, put 26 px from the corner: shorter, and up.
+            ((free, QRect(26, 26, 928, 711), QSize(920, 672)), (QPoint(26, 0), QSize(920, 633))),
+            ((free, QRect(26, 0, 928, 672), QSize(920, 633)), (QPoint(26, 0), QSize(920, 633))),  # it fits: kept
+            ((free, QRect(600, 9, 928, 400), QSize(920, 361)), (QPoint(352, 9), QSize(920, 361))),  # past the right
+            # A taskbar at the top: the frame moves below it.
+            ((QRect(0, 48, 1280, 672), QRect(0, 0, 928, 711), QSize(920, 672)), (QPoint(0, 48), QSize(920, 633))),
+        ]
+        for args, fitted in cases:
+            with self.subTest(frame=args[1]):
+                self.assertEqual(frame_fit(*args), fitted)
+
+    def test_a_shown_window_is_fitted_into_its_screen(self):
+        widget = QWidget()
+        self.addCleanup(widget.deleteLater)
+        free = widget.screen().availableGeometry()
+        widget.setGeometry(free.right() - 100, free.bottom() - 100, 300, 300)  # partly off the screen
+        widget.show()
+        self.addCleanup(widget.close)
+        APP.processEvents()
+        self.assertFalse(free.contains(widget.frameGeometry()))
+
+        fit_to_screen(widget)
+
+        self.assertTrue(free.contains(widget.frameGeometry()), widget.frameGeometry())
+        self.assertEqual(widget.size(), QSize(300, 300))
+
+    def test_the_default_height_holds_home_in_the_app_style(self):
+        # Offscreen fonts are not Segoe UI and run wide, so only the height is compared. Home scrolls (AID-045), so
+        # the window's own minimum no longer holds Home's height: Home's content must fit with no scrolling instead.
+        window = self.styled_window(1040)
+        home = self.home_on_screen(window)
+
+        self.assertEqual(window.height(), 780)
+        self.assertGreaterEqual(home.viewport().height(), home.widget().minimumSizeHint().height())
+        self.assertEqual(home.widget().height(), home.viewport().height())  # the page fills Home, as before
+
+    def short_full_home(self):
+        """A 680 px free area and the fullest Home: readings in both rows, a file line and a stamp on every limit
+        card (both limit files are missing), token data, and a two-line banner. Returns the window and Home's scroll
+        area, on screen."""
+        window = self.styled_window(680)
+        limits = {"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": reading(local(2026, 11, 16, 9))}
+        window.show_refresh(REFRESH._replace(limits=limits, codex_limits=limits, copy_failures=1))
+        return window, self.home_on_screen(window)
+
+    def test_home_scrolls_on_a_short_screen_so_its_bottom_cards_stay_in_reach(self):
+        # PR #19 review 1 (AID-045): at 150% on a 1080p screen, the fixed 920x780 window cut off Home's token cards.
+        window, home = self.short_full_home()
+
+        self.assertLessEqual(window.height(), 680)
+        self.assertIsInstance(home, QScrollArea)
+        self.assertEqual(home.frameShape(), QFrame.Shape.NoFrame)
+        # The page keeps the window's background: the scroll area paints none of its own.
+        corner = home.viewport().mapTo(window, home.viewport().rect().topLeft())  # in the page's margin
+        self.assertEqual(window.grab().toImage().pixelColor(corner.x() + 5, corner.y() + 5).name(), "#111318")
+        home.verticalScrollBar().setValue(home.verticalScrollBar().maximum())
+        for name in ("Token totals", "Top projects"):
+            with self.subTest(card=name):
+                card = next(frame for frame in home.findChildren(QFrame, "card") if frame.accessibleName() == name)
+                self.assertLess(card.mapTo(home.viewport(), card.rect().bottomLeft()).y(), home.viewport().height())
+
+    def test_home_never_scrolls_sideways_and_its_cards_still_set_the_minimum_width(self):
+        # AID-050: as before AID-045, Home's cards set the window's minimum width, with room for the scroll bar.
+        window, home = self.short_full_home()
+        page = home.widget()
+
+        def narrowest() -> int:
+            """Home's inside width once the window is as narrow as it goes."""
+            APP.processEvents()
+            window.resize(1, window.height())
+            APP.processEvents()
+            return home.viewport().width()
+
+        self.assertEqual(home.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.assertGreaterEqual(narrowest(), page.minimumSizeHint().width())
+        self.assertTrue(home.verticalScrollBar().isVisible())
+        window.show_refresh(REFRESH)  # no readings: the no-data texts run wider than the readings
+        self.assertGreaterEqual(narrowest(), page.minimumSizeHint().width())
+
+    def test_tab_reaches_home_whose_keys_scroll_it_and_a_click_clears_the_focus(self):
+        # AID-050: like the graph and the table, Home is a Tab stop after the tab bar, with the same focus border.
+        window, home = self.short_full_home()
+        window.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(window))
+        edge = home.mapTo(window, QPoint(0, home.height() // 2))  # on Home's left border
+
+        def border() -> str:
+            return window.grab().toImage().pixelColor(edge).name()
+
+        self.assertEqual(border(), "#111318")  # no outline until Tab is pressed
+        for focused in (window.findChild(QTabWidget).tabBar(), home):
+            QTest.keyClick(APP.focusWidget(), Qt.Key.Key_Tab)
+            self.assertIs(APP.focusWidget(), focused)
+        self.assertEqual(home.accessibleName(), "Home")
+        self.assertEqual(border(), "#7c8cff")
+        bar = home.verticalScrollBar()
+        for key, way in ((Qt.Key.Key_Down, 1), (Qt.Key.Key_PageDown, 1), (Qt.Key.Key_Up, -1), (Qt.Key.Key_PageUp, -1)):
+            with self.subTest(key=key):
+                before = bar.value()
+                QTest.keyClick(home, key)
+                self.assertEqual((bar.value() > before) - (bar.value() < before), way)
+
+        QTest.mouseClick(home.findChild(QLabel, "bigValue"), Qt.MouseButton.LeftButton)
+        self.assertIs(APP.focusWidget(), window)
+        self.assertEqual(border(), "#111318")
 
     def test_home_has_a_claude_and_a_codex_row_of_limit_cards_then_the_token_cards(self):
-        home = self.window.findChild(QTabWidget).widget(0)
+        home = self.window.findChild(QTabWidget).widget(0).widget()  # the page inside Home's scroll area
         grid = home.layout()
 
         def row_and_column(widget) -> tuple[int, int]:

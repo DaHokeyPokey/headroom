@@ -5,8 +5,8 @@ from itertools import zip_longest
 from pathlib import PureWindowsPath
 
 from PySide6.QtCharts import QBarCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, Slot
-from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QSignalBlocker, QSize, Qt, Slot
+from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTabWidget,
     QTreeWidget,
@@ -384,6 +385,14 @@ def new_page() -> tuple[QWidget, QGridLayout]:
     return page, grid
 
 
+class HomeArea(QScrollArea):
+    """Home's scroll area. Only its height scrolls: its page's minimum width is still the window's (AID-050)."""
+
+    def minimumSizeHint(self) -> QSize:
+        width = self.widget().minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width()
+        return QSize(width + 2 * self.frameWidth(), super().minimumSizeHint().height())
+
+
 def home_page() -> tuple[QWidget, list[Show]]:
     """A row of 5-hour and weekly cards under "Claude", one under "Codex", then the token cards (D-066)."""
     page, grid = new_page()
@@ -399,7 +408,17 @@ def home_page() -> tuple[QWidget, list[Show]]:
     for column, (card, show) in enumerate((token_card(), top_projects_card())):
         grid.addWidget(card, 4, column)
         shows.append(show)
-    return page, shows
+    # AID-045: a short screen scrolls Home rather than cutting off its token cards. With no frame or fill, the
+    # window's background shows through as before. Tab reaches it so the keys can scroll it, but a click does not
+    # focus it, so clicks still reach MainWindow and clear the focus (AID-050).
+    scroll = HomeArea(
+        widgetResizable=True, frameShape=QFrame.Shape.NoFrame, focusPolicy=Qt.FocusPolicy.TabFocus,
+        horizontalScrollBarPolicy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff, accessibleName="Home", objectName="home",
+    )
+    scroll.setWidget(page)
+    scroll.viewport().setAutoFillBackground(False)
+    page.setAutoFillBackground(False)  # setWidget turns it on
+    return scroll, shows
 
 
 def week_card() -> tuple[QFrame, Show]:
@@ -574,6 +593,24 @@ class MainWindow(QMainWindow):
             show(refresh, now)
 
 
+def frame_fit(free: QRect, frame: QRect, size: QSize) -> tuple[QPoint, QSize]:
+    """Where a window's frame goes and its inside size, so the whole frame, title bar included, lies in the screen's
+    free area (AID-050). A frame that fits keeps its place and size."""
+    margins = frame.size() - size
+    size = size.boundedTo(free.size() - margins)
+    outside = size + margins
+    x = max(free.left(), min(frame.left(), free.left() + free.width() - outside.width()))
+    y = max(free.top(), min(frame.top(), free.top() + free.height() - outside.height()))
+    return QPoint(x, y), size
+
+
+def fit_to_screen(window: QWidget) -> None:
+    """Call once the window is shown, when its frame is known."""
+    position, size = frame_fit(window.screen().availableGeometry(), window.frameGeometry(), window.size())
+    window.resize(size)
+    window.move(position)
+
+
 def build_main_window() -> MainWindow:
     tabs = QTabWidget(documentMode=True)
     shows = []
@@ -594,7 +631,8 @@ def build_main_window() -> MainWindow:
     window = MainWindow(banner, shows)
     window.setWindowTitle("Headroom")
     window.setCentralWidget(central)
-    window.resize(920, 780)  # the height Home's two rows of limit cards need in Segoe UI with style.qss
+    # What Home's two rows of limit cards need in Segoe UI with style.qss, within the screen's free area (AID-045).
+    window.resize(QSize(920, 780).boundedTo(QGuiApplication.primaryScreen().availableGeometry().size()))
     now = datetime.now(UTC)
     for show in shows:
         show(None, now)  # the no-data state until the first refresh arrives

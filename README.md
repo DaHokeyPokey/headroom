@@ -69,7 +69,7 @@ Each Codex reply carries its 5-hour limit, its weekly limit, or both, and Pi Age
 
 ## Home page
 
-Home shows two rows of limit cards, Claude and Codex, each with a 5-hour card and a weekly card, then the all-time token totals and the three projects with the most tokens. Each limit card shows the percent used and its bar, when the limit resets and how long until then, and when the reading was last updated. Claude's cards read `statusline-last.json` and Codex's read `codex-limit-last.json`; a card says when its file is not found or can't be read, and keeps its last reading. Before the first reading, a card says how to get one. When a reset time passes with no new reading, the card keeps the last reading and its time and says when the limit reset.
+Home shows two rows of limit cards, Claude and Codex, each with a 5-hour card and a weekly card, then the all-time token totals and the three projects with the most tokens. Each limit card shows the percent used and its bar, when the limit resets and how long until then, and when the reading was last updated. Claude's cards read `statusline-last.json` and Codex's read `codex-limit-last.json`; a card says when its file is not found or can't be read, and keeps its last reading. Before the first reading, a card says how to get one. When a reset time passes with no new reading, the card keeps the last reading and its time and says when the limit reset. On a screen too short for all of Home, Home scrolls.
 
 ## Tokens page
 
@@ -85,7 +85,7 @@ A Claude Code session file with no such working folder still counts, whether its
 
 ## Keyboard
 
-Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch between Home, Tokens, and Projects. On the Tokens page, press Tab again to reach Group by, where the Up and Down arrow keys change the grouping, then the week buttons, which Space presses, then the graph, whose name gives its week and grouping. On the Projects page, press Tab again to reach Model, Effort, and Harness, where the Up and Down arrow keys change the filter, then the table, where the Up and Down arrow keys move through its rows. Right opens a project into its days and Left closes it, Enter does either, and Left on a day goes back to its project. A mouse click clears the focus outline.
+Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch between Home, Tokens, and Projects. On Home, press Tab again to reach the page, where the Up and Down arrow keys and Page Up and Page Down scroll it. On the Tokens page, press Tab again to reach Group by, where the Up and Down arrow keys change the grouping, then the week buttons, which Space presses, then the graph, whose name gives its week and grouping. On the Projects page, press Tab again to reach Model, Effort, and Harness, where the Up and Down arrow keys change the filter, then the table, where the Up and Down arrow keys move through its rows. Right opens a project into its days and Left closes it, Enter does either, and Left on a day goes back to its project. A mouse click clears the focus outline.
 
 ## Privacy
 
