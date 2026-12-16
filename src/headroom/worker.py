@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -218,7 +218,7 @@ class RefreshWorker(QObject):
 
     def _read_archive(self) -> None:
         """Read new or changed archived files into the database, or raise."""
-        files = [(path, _version(path)) for path in _archived_files(self._archive)]
+        files = [(path, _version(path)) for path in self._until_stopped(_archived_files(self._archive))]
         # The archive never deletes, so a file read before and missing now means the scan missed it or the archive
         # lost it. A rebuild would drop its rows, and any refresh would show the archive as whole, so it fails (D-051).
         scanned = {path for path, _ in files}
@@ -230,7 +230,8 @@ class RefreshWorker(QObject):
         # An upsert adds or replaces rows but never removes one, so a file rewritten rather than appended to could
         # leave rows for responses it no longer holds. Files can share a response's rows, so all are rebuilt (D-049).
         rewritten = any(
-            path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed
+            path in self._seen and not _appended(path, version, self._seen[path])
+            for path, version in self._until_stopped(changed)
         )
         # Windows paths match their checkpoints in any letter case, but a folder renamed only in case would group its
         # files and name its fallback project two ways (D-076), so it rebuilds under the new name (PR #18 review 1).
@@ -260,15 +261,16 @@ class RefreshWorker(QObject):
         # read are sorted, so an idle refresh sorts nothing.
         changed = sorted(changed, key=lambda file: (file[1][0], file[0]))
         seen, problems = ({}, {}) if rebuild else (dict(self._seen), dict(self._problems))
+        if self.stopping.is_set():  # the last file's lookup may have been the one in hand
+            raise Stopped
         # One transaction for the clear and every file's rows and checkpoint, so a failure leaves the database and
         # this cache as they were, and the next refresh starts from the same point (D-050).
         self._con.begin()
         try:
             if rebuild:
                 store.clear_token_rows(self._con)
-            for path, version in changed:
-                if self.stopping.is_set():
-                    raise Stopped  # rolled back below, so no checkpoint or partial row is kept
+            # A stop is rolled back below, so no checkpoint or partial row is kept.
+            for path, version in self._until_stopped(changed):
                 rel = path.relative_to(self._archive)
                 pi = _pi_folder(rel.parts[0])
                 parsed = read_pi_rows(path) if pi else read_token_rows(self._archive, path)
@@ -301,7 +303,7 @@ class RefreshWorker(QObject):
         """Each Claude Code file's recorded cwd, in the bytes the scan found."""
         return {
             path: recorded_cwd(self._archive, path, version[1])
-            for path, version in files
+            for path, version in self._until_stopped(files)
             if not _pi_folder(path.relative_to(self._archive).parts[0])
         }
 
@@ -312,9 +314,17 @@ class RefreshWorker(QObject):
         folders = {folder for folder in folders if not _pi_folder(folder)}
         return {
             path: self._cwds[path] if path in self._cwds else recorded_cwd(self._archive, path, size)
-            for path, (_, size, _) in self._seen.items()
+            for path, (_, size, _) in self._until_stopped(self._seen.items())
             if folders and path.relative_to(self._archive).parts[0] in folders
         }
+
+    def _until_stopped(self, files: Iterable) -> Iterator:
+        """files, one at a time, raising Stopped before the next once the app is quitting (AID-056). The file in hand
+        finishes first, so no read is cut off partway."""
+        for file in files:
+            if self.stopping.is_set():
+                raise Stopped
+            yield file
 
 
 def _pi_folder(folder: str) -> bool:

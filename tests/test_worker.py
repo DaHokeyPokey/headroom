@@ -1020,6 +1020,45 @@ class RefreshWorkerTest(unittest.TestCase):
         self.worker.stop()
         self.assertEqual(self.after_restart(), (None, (20, 40, 60, 80, 200), ["msg_2", "msg_9"]))  # not msg_1
 
+    def test_a_stop_while_a_rebuild_looks_up_recorded_cwds_ends_it_before_the_next_file(self):
+        # PR #26 review 1 (R1): before reading rows, a rebuild reads every Claude Code file for its recorded cwd, to
+        # the end of a file that records none, and that pass went on after the stop.
+        for name, msg_id in (("a.jsonl", "msg_1"), ("b.jsonl", "msg_2"), ("c.jsonl", "msg_3")):
+            self.claude_file(name, None, msg_id)
+        self.worker.run_cycle()
+        con = self.worker._con
+
+        def state():
+            ids = self.stored("SELECT message_id FROM token_usage ORDER BY 1")
+            return worker_module.store.read_files(con), worker_module.store.token_totals(con), ids
+
+        before = state()
+        rewritten = self.source / "D--work-app" / "a.jsonl"
+        rewritten.write_bytes(rewritten.read_bytes().replace(b"msg_1", b"msg_9"))  # same size: the next refresh rebuilds
+        later = rewritten.stat().st_mtime_ns + 1_000_000_000
+        os.utime(rewritten, ns=(later, later))
+        real = worker_module.recorded_cwd
+        lookups = []
+
+        def look_up_then_quit(archive, path, size):
+            lookups.append(path.name)
+            self.worker.stopping.set()  # the app quits during the first lookup
+            return real(archive, path, size)
+
+        with (
+            mock.patch.object(worker_module, "recorded_cwd", side_effect=look_up_then_quit),
+            self.assertLogs(worker_module.log, "INFO") as logs,
+        ):
+            self.worker.run_cycle()
+
+        self.assertEqual(len(lookups), 1)
+        self.assertIn("INFO:headroom.worker:Refresh stopped early: Headroom is quitting", logs.output)
+        self.assertEqual(len(self.results), 1)  # only the first refresh's
+        self.assertEqual(self.failures, [])
+        self.assertEqual(state(), before)
+        self.worker.stop()
+        self.assertEqual(self.after_restart(), (None, (30, 60, 90, 120, 300), ["msg_2", "msg_3", "msg_9"]))
+
     def test_quitting_during_a_refresh_ends_it_early_and_saves_the_close_choice_first(self):
         # Issue #23 (AID-056, AID-048): stop_worker no longer waits for the whole refresh, and a close choice queued
         # before it is still saved on the worker's thread before the database closes.
