@@ -988,3 +988,14 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertIn(banner_text(2, False, 1), self.texts())
         self.assertIn(COPY_FAILED, banner_text(2, False, 1))
+
+    def test_a_failed_refresh_keeps_the_copy_warning_of_the_last_good_one(self):
+        # PR #19 review 1: the failure banner dropped the copy line while the old totals stayed on screen.
+        banner = self.window.findChild(QLabel, "banner")
+        self.window.show_refresh(REFRESH._replace(copy_failures=1))
+        self.window.show_failure("OSError")
+        self.assertEqual(banner.text(), banner_text(2, True, 1))
+
+        self.window.show_refresh(REFRESH._replace(format_problems=0))  # a clean refresh clears it
+        self.assertEqual(banner.text(), "")
+        self.assertFalse(banner.isVisibleTo(self.window))

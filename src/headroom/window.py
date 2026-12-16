@@ -565,7 +565,8 @@ class MainWindow(QMainWindow):
         # The error type is already in the log; the screen gets a safe message only. The last good data is drawn
         # again, so its numbers and stamps stay while time-based text such as a reset countdown moves on.
         self._draw(self._last)
-        set_text(self._banner, banner_text(self._last.format_problems if self._last else 0, True))
+        problems, copy_failures = (self._last.format_problems, self._last.copy_failures) if self._last else (0, 0)
+        set_text(self._banner, banner_text(problems, True, copy_failures))
 
     def _draw(self, refresh: Refresh | None) -> None:
         now = datetime.now(UTC)
