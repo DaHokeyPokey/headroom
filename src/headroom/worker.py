@@ -42,6 +42,7 @@ class Refresh(NamedTuple):
     archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
     copy_failures: int = 0  # Claude Code and Pi folders or files not listed or copied, summed from archive_sessions
     in_progress: bool = False  # sent before the copy and read: new limit readings, the rest as last finished (AID-062)
+    projects: list | tuple = ()  # as store.project_paths, read with the tokens; also projects without tokens (AID-066)
 
 
 class RefreshWorker(QObject):
@@ -51,6 +52,7 @@ class RefreshWorker(QObject):
     refreshed = Signal(object)  # a Refresh: each refresh sends one in progress, then the finished one (AID-062)
     failed = Signal(str)  # the error type only: an error message could quote file contents
     close_choice_loaded = Signal(str)  # a CLOSE_CHOICES value, or "" when not answered yet (AID-048)
+    tracked_projects_loaded = Signal(object)  # a list of the tracked projects' keys, empty when none (AID-063)
 
     def __init__(
         self, source: Path, pi_source: Path, archive: Path, db_path: Path, status_path: Path, codex_path: Path,
@@ -64,6 +66,9 @@ class RefreshWorker(QObject):
         self._status_path = status_path
         self._codex_path = codex_path
         self._settings = db_path.with_name("settings.json")  # the close choice, in the app folder (AID-048)
+        # settings.json's valid settings, loaded at the start and kept as saved (AID-063). None when the file was there
+        # but could not be read, so a save reads it again first (AID-065).
+        self._saved: dict | None = {}
         self._interval_ms = interval_ms
         self._timer: QTimer | None = None
         self._con = None
@@ -74,15 +79,23 @@ class RefreshWorker(QObject):
         self._cwds: dict[Path, str | None] = {}  # archived Claude Code file -> recorded cwd when last read (AID-037)
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
         self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
-        self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by day, by project)
+        # The last good token read: (time, totals, by slice, by day, by project, project paths).
+        self._tokens: tuple | None = None
         self._finished: Refresh | None = None  # the last refresh that ended without an error or a stop
         # Set from the UI thread as the app quits, so a refresh in progress ends between files (AID-056).
         self.stopping = threading.Event()
 
     @Slot()
     def start(self) -> None:
-        """Send the saved close choice, then refresh now and on every tick."""
-        self.close_choice_loaded.emit(_load_close_choice(self._settings))
+        """Send the saved settings, then refresh now and on every tick."""
+        try:
+            self._saved = _load_settings(self._settings)
+        except OSError as exc:  # nothing applies this run, but nothing is lost: a save reads the file again (AID-065)
+            log.warning("No close choice or tracked projects: settings.json can't be read: %s", type(exc).__name__)
+            self._saved = None
+        loaded = self._saved or {}
+        self.close_choice_loaded.emit(loaded.get("on_close", ""))
+        self.tracked_projects_loaded.emit(list(loaded.get("tracked_projects", [])))
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.run_cycle)
         self._timer.start(self._interval_ms)
@@ -103,9 +116,28 @@ class RefreshWorker(QObject):
         after it (AID-048). A failure is logged and leaves settings.json as it was, so the next start loads the last
         saved choice, or the next close asks when none was saved."""
         try:
-            _save_close_choice(self._settings, choice)
+            self._save_setting("on_close", choice)
         except OSError as exc:
             log.warning("The close choice was not saved: %s", type(exc).__name__)
+
+    @Slot(object)
+    def save_tracked_projects(self, keys: list[str]) -> None:
+        """Save the project keys the owner tracks, queued from the window as the close choice is (AID-063). A failure
+        is logged and leaves settings.json as it was."""
+        try:
+            self._save_setting("tracked_projects", list(keys))
+        except OSError as exc:
+            log.warning("The tracked projects were not saved: %s", type(exc).__name__)
+
+    def _save_setting(self, key: str, value) -> None:
+        """Write settings.json whole, with this setting and the others as last loaded or saved, so saving one never
+        drops another (AID-063). They count as saved only once the write succeeds, so a later save never writes a
+        value whose own save failed (PR #31 review R3). A file the start could not read is read again first, and
+        while it still can't be, the OSError leaves it as it is (AID-065)."""
+        saved = self._saved if self._saved is not None else _load_settings(self._settings)
+        candidate = {**saved, key: value}
+        _save_settings(self._settings, candidate)
+        self._saved = candidate
 
     @Slot()
     def run_cycle(self) -> None:
@@ -190,6 +222,7 @@ class RefreshWorker(QObject):
                     (anchor, store.tokens_by_slice(con, anchor)),
                     store.tokens_by_day(con),
                     store.tokens_by_project(con),
+                    store.project_paths(con),
                 )
             except Exception as exc:  # as above: the last good token read stays
                 log.error("Archive refresh failed: %s", type(exc).__name__)
@@ -199,8 +232,8 @@ class RefreshWorker(QObject):
 
     def _result(self, anchor: datetime, readings: dict, archive_error: str | None, copy_failures: int) -> Refresh:
         """A Refresh with these limit readings and the last good token read, or no tokens before one commits."""
-        no_tokens = (None, (0, 0, 0, 0, 0), (anchor, []), [], [])
-        refreshed_at, totals, by_slice, by_day, by_project = self._tokens or no_tokens
+        no_tokens = (None, (0, 0, 0, 0, 0), (anchor, []), [], [], [])
+        refreshed_at, totals, by_slice, by_day, by_project, projects = self._tokens or no_tokens
         return Refresh(
             refreshed_at=refreshed_at,
             totals=totals,
@@ -211,6 +244,7 @@ class RefreshWorker(QObject):
             format_problems=sum(self._problems.values()),
             archive_error=archive_error,
             copy_failures=copy_failures,
+            projects=projects,
         )
 
     def _archive_pi(self) -> int:
@@ -454,24 +488,42 @@ def _raise(exc: OSError) -> None:
     raise exc
 
 
-def _load_close_choice(path: Path) -> str:
-    """The saved close choice, or "" when there is none: a missing, linked, unreadable or invalid file counts as not
-    answered, so the next close asks again (AID-048)."""
+def _load_settings(path: Path) -> dict:
+    """settings.json's valid settings, each checked on its own. A missing or linked file, or one whose text is not
+    valid settings, has none, so the close choice counts as not answered, and the next close asks again (AID-048),
+    nothing is tracked (AID-063), and a save writes over it. Any other OSError means the file is there but can't be
+    read now, so it is raised, and nothing is written over settings never seen (AID-065). Logs give the error type
+    only, never the file's text."""
     try:
         if is_link_entry(path.lstat()):
-            raise OSError("settings.json is a link")  # never read through one (D-033)
-        choice = json.loads(path.read_text(encoding="utf-8"))["on_close"]
-        if choice not in CLOSE_CHOICES:
-            raise ValueError("not a close choice")
+            log.warning("No close choice or tracked projects: settings.json is a link, so it is not read")  # D-033
+            return {}
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError("not a JSON object")
+    except FileNotFoundError:  # no file is no problem: nothing was saved yet
+        log.info("No saved close choice: FileNotFoundError")
+        return {}
     # Very deep nesting raises RecursionError, which must not stop start() before its timer (PR #20 review R1).
-    except (OSError, ValueError, LookupError, TypeError, RecursionError) as exc:
-        log.info("No saved close choice: %s", type(exc).__name__)  # the type only: never the file's text
-        return ""
-    return choice
+    except (ValueError, RecursionError) as exc:
+        log.info("No saved close choice: %s", type(exc).__name__)
+        log.warning("No projects are tracked: settings.json is not valid settings: %s", type(exc).__name__)
+        return {}
+    settings = {}
+    if saved.get("on_close") in CLOSE_CHOICES:
+        settings["on_close"] = saved["on_close"]
+    else:
+        log.info("No saved close choice")
+    tracked = saved.get("tracked_projects", [])  # missing in a file saved before tracking (D-086)
+    if isinstance(tracked, list) and all(isinstance(key, str) for key in tracked):
+        settings["tracked_projects"] = tracked
+    else:
+        log.warning("No projects are tracked: the saved tracked projects are not a list of project keys")
+    return settings
 
 
-def _save_close_choice(path: Path, choice: str) -> None:
-    """Write the close choice through a temporary file and a replace, as the archive copies (D-033)."""
+def _save_settings(path: Path, settings: dict) -> None:
+    """Write every setting through a temporary file and a replace, as the archive copies (D-033)."""
     if is_link(path.parent):
         raise OSError("the app folder is a link")
     # A leftover is removed first (unlink deletes a link itself, never its target), then the file is created
@@ -481,7 +533,7 @@ def _save_close_choice(path: Path, choice: str) -> None:
     tmp.unlink(missing_ok=True)
     try:
         with open(tmp, "x", encoding="utf-8") as f:
-            json.dump({"on_close": choice}, f)
+            json.dump(settings, f)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)

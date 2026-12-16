@@ -163,9 +163,11 @@ def main() -> int:
     # Queued to the window's UI thread, and connected before the first refresh can arrive.
     worker.refreshed.connect(window.show_refresh)
     worker.failed.connect(window.show_failure)
-    # The close choice is loaded and saved on the worker's thread only (AID-048).
+    # The close choice and the tracked projects are loaded and saved on the worker's thread only (AID-048, AID-063).
     worker.close_choice_loaded.connect(window.show_close_choice)
     window.close_choice_chosen.connect(worker.save_close_choice)
+    worker.tracked_projects_loaded.connect(window.show_tracked_projects)
+    window.tracked_projects_chosen.connect(worker.save_tracked_projects)
     # The window can hide to the tray, and closing Settings must not end the app, so MainWindow quits it itself.
     app.setQuitOnLastWindowClosed(False)
     thread = QThread()
