@@ -1229,6 +1229,92 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
         self.assertEqual(self.tracked_after_restart(), [["d:\\made\\up"]])
 
+    def unreadable_settings(self, times: int):
+        """Reading settings.json fails with PermissionError this many times, as while another program holds it."""
+        real, left = Path.read_text, [times]
+
+        def read_text(path: Path, *args, **kwargs) -> str:
+            if path == self.settings and left[0]:
+                left[0] -= 1
+                raise PermissionError("settings.json is in use")
+            return real(path, *args, **kwargs)
+
+        return mock.patch.object(Path, "read_text", autospec=True, side_effect=read_text)
+
+    def write_both_settings(self) -> str:
+        """Save a close choice and a tracked project, as an earlier run would have. Returns the file's text."""
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps({"on_close": "hide", "tracked_projects": ["d:\\made\\up"]})
+        self.settings.write_text(text, encoding="utf-8")
+        return text
+
+    def test_a_settings_file_unreadable_at_the_start_is_read_again_before_a_save_so_no_setting_is_lost(self):
+        # PR #31 review R1 (AID-065): a read that failed once left nothing loaded, so the next save of one setting
+        # wrote only that one and dropped the other.
+        cases = (
+            ("close choice", lambda worker: worker.save_close_choice("quit"), "quit", ["d:\\made\\up"]),
+            ("tracked projects", lambda worker: worker.save_tracked_projects(["d:\\other"]), "hide", ["d:\\other"]),
+        )
+        for name, save, choice, tracked in cases:
+            with self.subTest(saved=name):
+                self.write_both_settings()
+                again = self.restarted()
+                loaded = []
+                again.close_choice_loaded.connect(loaded.append)
+                again.tracked_projects_loaded.connect(loaded.append)
+                with self.unreadable_settings(1), self.assertLogs(worker_module.log, "WARNING") as logs:
+                    try:
+                        again.start()
+                        save(again)
+                    finally:
+                        again.stop()
+
+                self.assertEqual(loaded, ["", []])  # nothing applies while it can't be read
+                self.assertTrue(any("settings.json can't be read: PermissionError" in line for line in logs.output))
+                self.assertFalse(any("not saved" in line for line in logs.output))
+                self.assertEqual(self.choice_after_restart(), [choice])
+                self.assertEqual(self.tracked_after_restart(), [tracked])
+
+    def test_a_settings_file_that_stays_unreadable_is_left_as_it_is_and_each_save_warns(self):
+        # AID-065: with the file still unreadable, a save would write over settings it never saw.
+        text = self.write_both_settings()
+        again = self.restarted()
+        with self.unreadable_settings(3):
+            try:
+                again.start()
+                with self.assertLogs(worker_module.log, "WARNING") as logs:
+                    again.save_close_choice("quit")
+                    again.save_tracked_projects([])
+            finally:
+                again.stop()
+
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:headroom.worker:The close choice was not saved: PermissionError",
+                "WARNING:headroom.worker:The tracked projects were not saved: PermissionError",
+            ],
+        )
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+        self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
+
+    def test_a_corrupt_settings_file_is_replaced_by_the_next_save(self):
+        # AID-065: text that is not valid settings holds nothing usable, so a save writes over it as before.
+        self.settings.parent.mkdir(parents=True)
+        for text in (f"{SECRET} is not JSON", "\udcff", '["hide"]'):
+            with self.subTest(text=text):
+                self.settings.write_text(text, encoding="utf-8", errors="surrogateescape")
+                again = self.restarted()
+                with self.assertLogs(worker_module.log, "WARNING"):
+                    try:
+                        again.start()
+                        again.save_tracked_projects(["d:\\made\\up"])
+                    finally:
+                        again.stop()
+
+                self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")),
+                                 {"tracked_projects": ["d:\\made\\up"]})
+
     def test_a_value_whose_save_failed_is_not_written_by_a_later_save_of_the_other_setting(self):
         # PR #31 review R3: the failed value was kept as saved, so the next save of the other setting wrote it.
         self.settings.parent.mkdir(parents=True)

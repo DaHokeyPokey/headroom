@@ -65,7 +65,9 @@ class RefreshWorker(QObject):
         self._status_path = status_path
         self._codex_path = codex_path
         self._settings = db_path.with_name("settings.json")  # the close choice, in the app folder (AID-048)
-        self._saved: dict = {}  # settings.json's valid settings, loaded at the start and kept as saved (AID-063)
+        # settings.json's valid settings, loaded at the start and kept as saved (AID-063). None when the file was there
+        # but could not be read, so a save reads it again first (AID-065).
+        self._saved: dict | None = {}
         self._interval_ms = interval_ms
         self._timer: QTimer | None = None
         self._con = None
@@ -84,9 +86,14 @@ class RefreshWorker(QObject):
     @Slot()
     def start(self) -> None:
         """Send the saved settings, then refresh now and on every tick."""
-        self._saved = _load_settings(self._settings)
-        self.close_choice_loaded.emit(self._saved.get("on_close", ""))
-        self.tracked_projects_loaded.emit(list(self._saved.get("tracked_projects", [])))
+        try:
+            self._saved = _load_settings(self._settings)
+        except OSError as exc:  # nothing applies this run, but nothing is lost: a save reads the file again (AID-065)
+            log.warning("No close choice or tracked projects: settings.json can't be read: %s", type(exc).__name__)
+            self._saved = None
+        loaded = self._saved or {}
+        self.close_choice_loaded.emit(loaded.get("on_close", ""))
+        self.tracked_projects_loaded.emit(list(loaded.get("tracked_projects", [])))
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.run_cycle)
         self._timer.start(self._interval_ms)
@@ -123,8 +130,10 @@ class RefreshWorker(QObject):
     def _save_setting(self, key: str, value) -> None:
         """Write settings.json whole, with this setting and the others as last loaded or saved, so saving one never
         drops another (AID-063). They count as saved only once the write succeeds, so a later save never writes a
-        value whose own save failed (PR #31 review R3)."""
-        candidate = {**self._saved, key: value}
+        value whose own save failed (PR #31 review R3). A file the start could not read is read again first, and
+        while it still can't be, the OSError leaves it as it is (AID-065)."""
+        saved = self._saved if self._saved is not None else _load_settings(self._settings)
+        candidate = {**saved, key: value}
         _save_settings(self._settings, candidate)
         self._saved = candidate
 
@@ -476,20 +485,25 @@ def _raise(exc: OSError) -> None:
 
 
 def _load_settings(path: Path) -> dict:
-    """settings.json's valid settings, each checked on its own. A missing, linked, unreadable or invalid file has
-    none, so the close choice counts as not answered, and the next close asks again (AID-048), and nothing is tracked
-    (AID-063). Logs give the error type only, never the file's text."""
+    """settings.json's valid settings, each checked on its own. A missing or linked file, or one whose text is not
+    valid settings, has none, so the close choice counts as not answered, and the next close asks again (AID-048),
+    nothing is tracked (AID-063), and a save writes over it. Any other OSError means the file is there but can't be
+    read now, so it is raised, and nothing is written over settings never seen (AID-065). Logs give the error type
+    only, never the file's text."""
     try:
         if is_link_entry(path.lstat()):
-            raise OSError("settings.json is a link")  # never read through one (D-033)
+            log.warning("No close choice or tracked projects: settings.json is a link, so it is not read")  # D-033
+            return {}
         saved = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(saved, dict):
             raise ValueError("not a JSON object")
+    except FileNotFoundError:  # no file is no problem: nothing was saved yet
+        log.info("No saved close choice: FileNotFoundError")
+        return {}
     # Very deep nesting raises RecursionError, which must not stop start() before its timer (PR #20 review R1).
-    except (OSError, ValueError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         log.info("No saved close choice: %s", type(exc).__name__)
-        if not isinstance(exc, FileNotFoundError):  # no file is no problem: nothing was saved yet
-            log.warning("No projects are tracked: settings.json can't be read: %s", type(exc).__name__)
+        log.warning("No projects are tracked: settings.json is not valid settings: %s", type(exc).__name__)
         return {}
     settings = {}
     if saved.get("on_close") in CLOSE_CHOICES:
