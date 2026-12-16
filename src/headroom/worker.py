@@ -122,9 +122,11 @@ class RefreshWorker(QObject):
 
     def _save_setting(self, key: str, value) -> None:
         """Write settings.json whole, with this setting and the others as last loaded or saved, so saving one never
-        drops another (AID-063)."""
-        self._saved[key] = value
-        _save_settings(self._settings, self._saved)
+        drops another (AID-063). They count as saved only once the write succeeds, so a later save never writes a
+        value whose own save failed (PR #31 review R3)."""
+        candidate = {**self._saved, key: value}
+        _save_settings(self._settings, candidate)
+        self._saved = candidate
 
     @Slot()
     def run_cycle(self) -> None:

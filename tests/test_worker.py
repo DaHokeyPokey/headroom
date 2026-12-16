@@ -1229,6 +1229,32 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
         self.assertEqual(self.tracked_after_restart(), [["d:\\made\\up"]])
 
+    def test_a_value_whose_save_failed_is_not_written_by_a_later_save_of_the_other_setting(self):
+        # PR #31 review R3: the failed value was kept as saved, so the next save of the other setting wrote it.
+        self.settings.parent.mkdir(parents=True)
+        cases = (
+            ("close choice", lambda worker: worker.save_close_choice("quit"),
+             lambda worker: worker.save_close_choice("hide"),
+             lambda worker: worker.save_tracked_projects(["d:\\made\\up"]), ("quit", ["d:\\made\\up"])),
+            ("tracked projects", lambda worker: worker.save_tracked_projects(["d:\\made\\up"]),
+             lambda worker: worker.save_tracked_projects(["d:\\other"]),
+             lambda worker: worker.save_close_choice("hide"), ("hide", ["d:\\made\\up"])),
+        )
+        for name, first, failing, other, (choice, tracked) in cases:
+            with self.subTest(failed=name):
+                self.settings.unlink(missing_ok=True)
+                worker = self.restarted()
+                first(worker)
+                with (
+                    mock.patch.object(worker_module.os, "replace", side_effect=PermissionError("settings.json in use")),
+                    self.assertLogs(worker_module.log, "WARNING"),
+                ):
+                    failing(worker)
+                other(worker)
+
+                self.assertEqual(self.choice_after_restart(), [choice])
+                self.assertEqual(self.tracked_after_restart(), [tracked])
+
     def test_the_tracked_projects_are_loaded_and_saved_on_the_worker_thread(self):
         # AID-063, as AID-048: settings.json is read and written on the worker's thread only.
         class Window(QObject):
