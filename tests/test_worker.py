@@ -653,6 +653,19 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(self.results[-1].totals, (0, 0, 0, 0, 0))  # what a clean read of this file gives
 
+    def test_text_appended_to_a_counted_last_line_padded_with_zero_bytes_rebuilds(self):
+        # PR #29 review 1: NUL bytes at the line's end are removed, so it is counted, and stays open like any other.
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_1", "req_1")) + "\0" * 50)  # no newline
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].totals[-1], 100)
+        with open(self.session, "a", encoding="utf-8") as f:
+            f.write(json.dumps(assistant("msg_2", "req_2")) + "\n")  # the NUL bytes are now inside one complete line
+
+        self.worker.run_cycle()
+
+        self.assertEqual((self.results[-1].totals, self.results[-1].format_problems), ((0, 0, 0, 0, 0), 1))
+
     def test_a_checkpoint_saved_before_the_no_newline_rule_is_read_again(self):
         # PR #3 review 3: rules 2 gave such a file a digest, so text appended straight after it passed as an append.
         with open(self.session, "a", encoding="utf-8") as f:
