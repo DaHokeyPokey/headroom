@@ -1792,6 +1792,10 @@ class WorkerToWindowTest(unittest.TestCase):
         codex_path = root / ".pi" / "agent" / "codex-limit-last.json"
         codex_path.parent.mkdir(parents=True)
         codex_path.write_text(json.dumps(CODEX), encoding="utf-8")
+        # The session's project, tracked as the owner would have saved it, so the token total counts it (D-086).
+        (root / "app").mkdir()
+        tracked = {"tracked_projects": ["d:\\made\\up"]}  # the project key of assistant()'s cwd, D:\made\up
+        (root / "app" / "settings.json").write_text(json.dumps(tracked), encoding="utf-8")
         window = build_main_window()
         self.addCleanup(window.deleteLater)
         worker = RefreshWorker(
@@ -1802,6 +1806,8 @@ class WorkerToWindowTest(unittest.TestCase):
         worker.failed.connect(window.show_failure)
         worker.close_choice_loaded.connect(window.show_close_choice)
         window.close_choice_chosen.connect(worker.save_close_choice)
+        worker.tracked_projects_loaded.connect(window.show_tracked_projects)
+        window.tracked_projects_chosen.connect(worker.save_tracked_projects)
         thread = QThread()
         worker.moveToThread(thread)
         thread.started.connect(worker.start)
