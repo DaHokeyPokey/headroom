@@ -233,6 +233,49 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual(result.rows, [ROW])
         self.assertEqual(result.problems, 0)
 
+    def test_lines_of_zero_bytes_a_crash_left_are_skipped_logged_and_not_counted(self):
+        # Issue #27, AID-057: a crash can leave NUL bytes where data never reached the disk, and the file never changes.
+        with self.assertLogs(sessions.log, "WARNING") as logs:
+            result = self.read("\0" * 8666 + "\n", assistant(), "\0\n", "\0" * 3)  # the last line has no newline
+        path = self.archive / "proj-a" / "sess-1.jsonl"
+
+        self.assertEqual((result.rows, result.problems, result.open_row), ([ROW], 0, False))
+        self.assertEqual(
+            logs.output,
+            ["WARNING:headroom.sessions:3 zero-filled line(s) in sess-1.jsonl were skipped"],
+        )
+        with self.assertNoLogs(sessions.log):  # a cwd lookup reads part of a file the worker reads in full too
+            self.assertIsNone(sessions.recorded_cwd(self.archive, path, path.stat().st_size))
+
+    def test_zero_bytes_at_a_lines_ends_are_removed(self):
+        line = json.dumps(assistant())
+        for padded in ("\0" * 50 + line + "\n", line + "\0" * 50 + "\n"):
+            with self.subTest(before=padded.startswith("\0")):
+                result = self.read(padded)
+
+                self.assertEqual((result.rows, result.problems), ([ROW], 0))
+
+    def test_zero_bytes_inside_a_line_and_other_bad_bytes_still_count(self):
+        path = self.archive / "proj-a" / "sess-1.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(assistant()).encode()
+        inside = line.replace(b"msg_1", b"msg_\0")  # not padding, and JSON text cannot hold a raw NUL
+        path.write_bytes(inside + b"\n" + b"\0\0\xff\0\0\n" + b"\x01\x01\n" + line + b"\n")
+
+        with self.assertLogs(sessions.log, "WARNING") as logs:
+            result = sessions.read_token_rows(self.archive, path)
+
+        self.assertEqual((result.rows, result.problems), ([ROW], 3))
+        self.assertEqual(logs.output, ["WARNING:headroom.sessions:3 line(s) in sess-1.jsonl failed the format check"])
+
+    def test_a_cwd_line_padded_with_zero_bytes_still_gives_the_cwd(self):
+        user = {"type": "user", "cwd": "D:\\made\\up", "message": {"content": "hi"}}
+        result = self.read("\0" * 50 + json.dumps(user) + "\0\n", rel="D--made-up/sess-1.jsonl")
+        path = self.archive / "D--made-up" / "sess-1.jsonl"
+
+        self.assertEqual(result.cwd, "D:\\made\\up")
+        self.assertEqual(sessions.recorded_cwd(self.archive, path, path.stat().st_size), "D:\\made\\up")
+
     def test_largest_valid_count_is_kept(self):
         result = self.read(assistant(input_tokens=2**63 - 1))
 
@@ -568,6 +611,25 @@ class ReadPiRowsTest(unittest.TestCase):
         cut = self.read(pi_header(), pi_message(), '{"type": "message", "cut off')
 
         self.assertEqual((cut.rows, cut.problems, cut.open_row), ([PI_ROW], 0, False))
+
+    def test_lines_of_zero_bytes_a_crash_left_are_skipped_logged_and_not_counted(self):
+        # Issue #27: the owner's banner came from one such line in a Pi file, 8,666 NUL bytes and a newline.
+        with self.assertLogs(sessions.log, "WARNING") as logs:
+            result = self.read(pi_header(), "\0" * 8666 + "\n", pi_message())
+
+        self.assertEqual((result.rows, result.problems), ([PI_ROW], 0))
+        self.assertEqual(
+            logs.output,
+            [f"WARNING:headroom.sessions:1 zero-filled line(s) in {self.path.name} were skipped"],
+        )
+
+    def test_zero_bytes_at_a_lines_ends_are_removed(self):
+        header, line = "\0" * 5 + json.dumps(pi_header()) + "\n", json.dumps(pi_message())
+        for padded in ("\0" * 50 + line + "\n", line + "\0" * 50 + "\n"):
+            with self.subTest(before=padded.startswith("\0")):
+                result = self.read(header, padded)
+
+                self.assertEqual((result.rows, result.problems, result.cwd), ([PI_ROW], 0, PI_CWD))
 
     def test_the_same_message_twice_gives_one_row(self):
         self.assertEqual(self.read(pi_header(), pi_message(), pi_message()).rows, [PI_ROW])

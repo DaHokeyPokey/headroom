@@ -23,7 +23,8 @@ PI_USAGE_FIELDS = ("input", "output", "cacheWrite", "cacheRead")  # Pi's reasoni
 # 4: rows carry harness and effort, and Pi files under pi/ are read (D-067, D-068).
 # 5: a row's project is the key of its real folder's path, not the name Claude Code gives the folder (D-075 to
 #    D-077).
-READ_RULES = 5
+# 6: NUL padding is removed and zero-filled lines are skipped, not counted (AID-057).
+READ_RULES = 6
 
 
 class TokenRow(NamedTuple):
@@ -126,13 +127,20 @@ def read_pi_rows(path: Path) -> SessionFile:
 def _entries(path: Path, size: int | None = None) -> Iterator[tuple[dict | None, bool]]:
     """Each line's JSON object, or None when the line fails the format check, and whether the line ended with a
     newline. Blank lines are skipped. Given a size, only the file's first size bytes are read."""
+    zero_filled = 0
     with open(path, "rb") as f:
         for raw in f if size is None else _first_lines(f, size):
             # Only the last line can lack a newline. Cut off mid-write (even mid-character), it is skipped without
             # counting and read in full after the next archive copy (CSC-004). A complete one decodes and is kept.
             complete = raw.endswith(b"\n")
+            # A crash can leave NUL bytes where data never reached the disk, and the file never changes. At a line's
+            # ends they are padding, and a line of nothing else is skipped and logged, not counted (AID-057).
+            data = raw.rstrip(b"\r\n").strip(b"\0")
+            if not data and b"\0" in raw:
+                zero_filled += 1
+                continue
             try:
-                line = raw.decode("utf-8")  # strict, so a bad byte cannot pass as a replacement character
+                line = data.decode("utf-8")  # strict, so a bad byte cannot pass as a replacement character
             except UnicodeDecodeError:
                 if complete:
                     yield None, complete
@@ -146,6 +154,8 @@ def _entries(path: Path, size: int | None = None) -> Iterator[tuple[dict | None,
                     yield None, complete
                 continue
             yield (entry if isinstance(entry, dict) else None), complete
+    if zero_filled and size is None:  # a cwd lookup reads part of a file that is read in full too, which logs
+        log.warning("%d zero-filled line(s) in %s were skipped", zero_filled, path.name)
 
 
 def _first_lines(f: BinaryIO, size: int) -> Iterator[bytes]:

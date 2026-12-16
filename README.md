@@ -11,6 +11,8 @@ Headroom is a personal Windows desktop app for tracking Claude usage. It shows C
 
 Early development. The Home, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its Claude Code token totals match a separate count. Pi Agent's totals, harness, and effort are not yet checked on real data. For published builds, see the [Releases page](https://github.com/DaHokeyPokey/headroom/releases). Version 0.1.0 was released before the app was named Headroom.
 
+When session lines fail the format check, a strip above the tabs says how many, and `headroom.log` names their files. Lines of only zero (NUL) bytes, which a crash can leave in a session file, are skipped and logged with their file's name instead, so they never show in the strip. Zero bytes at either end of a line are removed before it is read, so a record next to them still counts.
+
 ## Requirements
 
 - Windows
