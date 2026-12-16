@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from headroom.paths import (
     app_data_dir, archive_dir, claude_projects_dir, codex_limit_file, is_link_entry, pi_sessions_dir,
 )
-from headroom.window import build_main_window
+from headroom.window import build_main_window, fit_to_screen
 from headroom.worker import RefreshWorker
 
 DATA_FOLDER_ERROR = "Headroom did not start: it cannot write to its data folder."
@@ -171,6 +171,7 @@ def main() -> int:
     thread.started.connect(worker.start)
     thread.start()
     window.show()
+    fit_to_screen(window)  # its frame is known once it is shown (AID-050)
     code = app.exec()
     stop_worker(worker, thread)
     lock.unlock()

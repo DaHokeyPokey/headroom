@@ -105,6 +105,16 @@ QLabel#banner {
     margin: 14px 20px 0 20px;
 }
 
+/* Home's page, which Tab reaches so the keys can scroll it. Its border shows only with the focus. */
+QScrollArea#home {
+    border: 1px solid transparent;
+    border-radius: 8px;
+}
+
+QScrollArea#home:focus {
+    border-color: #7c8cff;
+}
+
 /* The Projects page's tree. */
 QTreeWidget {
     background: #181b22;
