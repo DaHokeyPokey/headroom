@@ -166,6 +166,12 @@ def tokens_by_project(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str | N
     ).fetchall()
 
 
+def project_paths(con: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
+    """Every project with a saved cwd, with token rows or not, by key: its key and its path as saved last. A Pi
+    session with a header but no usage saves one (AID-066)."""
+    return con.execute("SELECT project, cwd FROM project ORDER BY project").fetchall()
+
+
 def save_project_cwd(con: duckdb.DuckDBPyConnection, cwd: str | None) -> None:
     """Keep a file's recorded cwd as its project's path. A later one for the same project replaces it, so the label
     is the path as recorded last (D-077, AID-036)."""

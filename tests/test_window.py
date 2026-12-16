@@ -1427,6 +1427,49 @@ class TrackedProjectsTest(unittest.TestCase):
         self.assertEqual(projects.currentItem().text(0), "D:\\mid")
         self.assertEqual(self.saved, [])  # listing saves nothing
 
+    def test_a_project_without_token_rows_is_listed_and_can_be_ticked_before_its_first_usage(self):
+        # PR #31 review R2 (AID-066): a Pi session with a header but no usage saves its project's path only.
+        header_only = REFRESH._replace(projects=[("D--header", "D:\\header"), ("D--early", "D:\\early")])
+        self.window.show_tracked_projects(["D--made-up"])
+        self.window.show_refresh(header_only)
+        _, projects = self.picker()
+
+        self.assertEqual(
+            self.listed(projects),
+            [
+                ("D:\\made\\up", "2026-12-14", True),
+                ("D--other", "2026-12-14", False),
+                ("D:\\early", "", False),  # undated last, by key
+                ("D:\\header", "", False),
+            ],
+        )
+
+        self.tick(projects, "D:\\header")
+
+        self.assertEqual(self.saved, [["D--header", "D--made-up"]])
+        self.assertEqual(self.shown(), [("D:\\made\\up", "1,000,000")])  # it adds no tokens
+        self.assertEqual(self.token_total(), "22.4M")
+
+        first_usage = header_only._replace(
+            by_day=[*REFRESH.by_day, day_row(15, project="D--header", cwd="D:\\header", counts=(7, 0, 0, 0))],
+            by_project=[*REFRESH.by_project, ("D--header", "D:\\header", 7, 0, 0, 0, 7)],
+        )
+        self.window.show_refresh(first_usage)
+
+        self.assertEqual(self.listed(projects)[0], ("D:\\header", "2026-12-15", True))
+        self.assertEqual(self.shown(), [("D:\\made\\up", "1,000,000"), ("D:\\header", "7")])
+        self.tick(projects, "D:\\made\\up", False)
+        self.assertEqual(self.token_total(), "7")
+
+    def test_a_tracked_project_without_tokens_yet_says_there_are_none_rather_than_to_choose(self):
+        self.window.show_tracked_projects(["D--header"])
+        self.window.show_refresh(REFRESH._replace(projects=[("D--header", "D:\\header")]))
+
+        self.assertNotIn(NO_TRACKED, self.page_texts(1) + self.page_texts(2))
+        self.assertIn(NO_TOKENS, self.page_texts(1))
+        self.assertIn(NO_TOKENS, self.page_texts(2))
+        self.assertEqual(self.token_total(), "\u2014")
+
     def test_the_keyboard_opens_the_picker_and_ticks_a_project(self):
         self.window.show_refresh(REFRESH)
         self.window.show()

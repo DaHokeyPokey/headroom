@@ -42,6 +42,7 @@ class Refresh(NamedTuple):
     archive_error: str | None = None  # the error type when the archive part failed; tokens are then the last good
     copy_failures: int = 0  # Claude Code and Pi folders or files not listed or copied, summed from archive_sessions
     in_progress: bool = False  # sent before the copy and read: new limit readings, the rest as last finished (AID-062)
+    projects: list | tuple = ()  # as store.project_paths, read with the tokens; also projects without tokens (AID-066)
 
 
 class RefreshWorker(QObject):
@@ -78,7 +79,8 @@ class RefreshWorker(QObject):
         self._cwds: dict[Path, str | None] = {}  # archived Claude Code file -> recorded cwd when last read (AID-037)
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
         self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
-        self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by day, by project)
+        # The last good token read: (time, totals, by slice, by day, by project, project paths).
+        self._tokens: tuple | None = None
         self._finished: Refresh | None = None  # the last refresh that ended without an error or a stop
         # Set from the UI thread as the app quits, so a refresh in progress ends between files (AID-056).
         self.stopping = threading.Event()
@@ -220,6 +222,7 @@ class RefreshWorker(QObject):
                     (anchor, store.tokens_by_slice(con, anchor)),
                     store.tokens_by_day(con),
                     store.tokens_by_project(con),
+                    store.project_paths(con),
                 )
             except Exception as exc:  # as above: the last good token read stays
                 log.error("Archive refresh failed: %s", type(exc).__name__)
@@ -229,8 +232,8 @@ class RefreshWorker(QObject):
 
     def _result(self, anchor: datetime, readings: dict, archive_error: str | None, copy_failures: int) -> Refresh:
         """A Refresh with these limit readings and the last good token read, or no tokens before one commits."""
-        no_tokens = (None, (0, 0, 0, 0, 0), (anchor, []), [], [])
-        refreshed_at, totals, by_slice, by_day, by_project = self._tokens or no_tokens
+        no_tokens = (None, (0, 0, 0, 0, 0), (anchor, []), [], [], [])
+        refreshed_at, totals, by_slice, by_day, by_project, projects = self._tokens or no_tokens
         return Refresh(
             refreshed_at=refreshed_at,
             totals=totals,
@@ -241,6 +244,7 @@ class RefreshWorker(QObject):
             format_problems=sum(self._problems.values()),
             archive_error=archive_error,
             copy_failures=copy_failures,
+            projects=projects,
         )
 
     def _archive_pi(self) -> int:

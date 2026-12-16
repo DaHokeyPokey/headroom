@@ -1554,6 +1554,17 @@ class RefreshWorkerTest(unittest.TestCase):
         for table in ("token_usage", "project", "archived_file"):  # no row or column holds message text
             self.assertNotIn(SECRET, repr(self.stored(f"SELECT COLUMNS(*)::VARCHAR FROM {table}")))  # no pytz needed
 
+    def test_a_pi_session_with_a_header_but_no_usage_still_brings_its_project(self):
+        # PR #31 review R2 (AID-066): Choose projects lists it before its first usage, though it has no token rows.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(cwd="D:\\Header\\Only"))
+
+        self.worker.run_cycle()
+
+        [result] = self.results
+        self.assertEqual(result.projects, [("d:\\header\\only", "D:\\Header\\Only"), (KEY, "D:\\made\\up")])
+        self.assertEqual([key for key, *_ in result.by_project], [KEY])
+
     def test_a_pi_archive_folder_renamed_in_letter_case_is_still_read_as_pi(self):
         # PR #18 review 2 (R2-M): after the rename the scan gives Pi, and a check made for "pi" alone read Pi's file as
         # Claude Code's: no rows, but saved as read, so 100 tokens stayed where 110 belong, even after idle refreshes.

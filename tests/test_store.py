@@ -223,6 +223,18 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(sum(p[-1] for p in by_project), store.token_totals(self.con)[-1])
         self.assertEqual(self.con.execute("SELECT count(*) FROM project").fetchone(), (1,))
 
+    def test_project_paths_list_every_saved_project_with_or_without_token_rows(self):
+        # PR #31 review R2 (AID-066): a Pi session with a header but no usage saves its cwd and no token row.
+        store.add_token_rows(self.con, [row(project="d:\\projects\\a")])
+        store.save_project_cwd(self.con, "D:/Projects/a")
+        store.save_project_cwd(self.con, "D:\\Projects\\header-only")
+
+        self.assertEqual(
+            store.project_paths(self.con),
+            [("d:\\projects\\a", "D:/Projects/a"), ("d:\\projects\\header-only", "D:\\Projects\\header-only")],
+        )
+        self.assertEqual([key for key, *_ in store.tokens_by_project(self.con)], ["d:\\projects\\a"])
+
     def test_latest_limit_reading_per_window(self):
         self.assertIsNone(store.latest_limit_reading(self.con, "five_hour"))
         reset = T0 + timedelta(hours=5)

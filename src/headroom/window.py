@@ -224,17 +224,24 @@ def project_days(rows: list, chosen: tuple[str | None, str | None, str | None]) 
 
 def nothing_tracked(refresh: Refresh | None, tracked: set[str]) -> bool:
     """True when there are projects but the owner tracks none of them, so Tokens and Projects say how to choose some
-    (D-086, AID-063). With no project at all, they say there is no token data instead."""
-    return bool(refresh and refresh.by_project) and not any(row[0] in tracked for row in refresh.by_project)
+    (D-086, AID-063). With no project at all, or a tracked one with no tokens yet, they say there is no token data
+    instead."""
+    if refresh is None:
+        return False
+    known = {row[0] for row in refresh.by_project} | {folder for folder, _ in refresh.projects}
+    return bool(known) and not known & tracked
 
 
-def project_choices(by_project: list, by_day: list) -> list[tuple[str, str | None, date | None]]:
-    """Every project seen, for Choose projects: its key, its cwd if known, and its last-used local day, the latest of
-    its store.tokens_by_day days (None without one). Newest first, then by key (AID-063)."""
+def project_choices(projects: list, by_project: list, by_day: list) -> list[tuple[str, str | None, date | None]]:
+    """Every project seen, for Choose projects: those with token rows (store.tokens_by_project) and those with only a
+    saved path (store.project_paths, AID-066). Each as its key, its cwd if known, and its last-used local day, the
+    latest of its store.tokens_by_day days (None without one). Newest first, then by key (AID-063)."""
     last: dict[str, date] = {}
     for day, _, _, _, folder, *_ in by_day:
         last[folder] = max(day, last.get(folder, day))
-    choices = sorted((folder, cwd, last.get(folder)) for folder, cwd, *_ in by_project)
+    cwds = {folder: cwd for folder, cwd, *_ in by_project}
+    cwds.update(projects)  # the same path where both have one
+    choices = sorted((folder, cwd, last.get(folder)) for folder, cwd in cwds.items())
     return sorted(choices, key=lambda choice: choice[2] or date.min, reverse=True)  # stable, so keys stay in order
 
 
@@ -782,7 +789,7 @@ def project_picker(window: MainWindow) -> tuple[Callable[[], None], Show]:
                 for item in items]
 
     def show(refresh: Refresh | None, now: datetime) -> None:
-        choices = project_choices(refresh.by_project, refresh.by_day) if refresh else []
+        choices = project_choices(refresh.projects, refresh.by_project, refresh.by_day) if refresh else []
         rows = [(folder, project_label(folder, cwd), day.isoformat() if day else "", folder in window.tracked)
                 for folder, cwd, day in choices]
         # A tick redraws every page from its own itemChanged, and the list already shows it: clearing the list
