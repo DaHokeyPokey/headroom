@@ -65,6 +65,7 @@ COPY_FAILED = (
     "Some session files could not be copied from Claude Code or Pi, so token totals may be behind. "
     "Details are in headroom.log."
 )
+READING = "Reading session files. Token numbers update when it finishes."
 NOT_FOUND = "statusline-last.json not found"
 CANT_READ = "statusline-last.json can't be read"
 CODEX_NOT_FOUND = "codex-limit-last.json not found"
@@ -1193,6 +1194,44 @@ class MainWindowTest(unittest.TestCase):
         self.window.show_refresh(REFRESH._replace(format_problems=0))  # a clean refresh clears it
         self.assertEqual(banner.text(), "")
         self.assertFalse(banner.isVisibleTo(self.window))
+
+    def test_a_long_refresh_says_so_until_it_ends_and_its_limit_readings_show_at_once(self):
+        # Issue #24 (AID-062): a first start showed nothing for minutes, with no sign that a refresh was running.
+        banner = self.window.findChild(QLabel, "banner")
+        self.window.show_refresh(REFRESH._replace(copy_failures=1))
+        limits = {"five_hour": reading(local(2026, 11, 13, 16, 55), 40), "seven_day": None}
+        early = REFRESH._replace(copy_failures=1, limits=limits, in_progress=True)
+
+        with mock.patch.object(window_module, "READING_NOTE_MS", 10):
+            self.window.show_refresh(early)
+            self.assertIn("40%", self.texts())  # the limit cards take the early readings
+            self.assertEqual(banner.text(), banner_text(2, False, 1))  # the last refresh's lines, no note yet
+            QTest.qWait(200)
+            self.assertEqual(banner.text(), banner_text(2, False, 1) + "\n" + READING)
+
+            self.window.show_failure("OSError")  # a failure ends it too
+            self.assertEqual(banner.text(), banner_text(2, True, 1))
+            self.window.show_refresh(early)
+            QTest.qWait(200)
+            self.assertEqual(banner.text(), banner_text(2, True, 1) + "\n" + READING)  # the failure line stays
+
+            self.window.show_refresh(REFRESH._replace(limits=limits))
+            self.assertEqual(banner.text(), banner_text(2, False))
+            QTest.qWait(200)
+
+        self.assertEqual(banner.text(), banner_text(2, False))
+        self.assertIn("40%", self.texts())
+
+    def test_a_refresh_that_ends_before_the_delay_shows_no_note(self):
+        banner = self.window.findChild(QLabel, "banner")
+
+        with mock.patch.object(window_module, "READING_NOTE_MS", 50):
+            self.window.show_refresh(REFRESH._replace(in_progress=True))
+            self.window.show_refresh(REFRESH)
+            QTest.qWait(200)
+
+        self.assertEqual(banner.text(), banner_text(2, False))
+        self.assertNotIn(READING, self.texts())
 
 
 FIVE_RESET = local(2026, 11, 13, 16, 55)

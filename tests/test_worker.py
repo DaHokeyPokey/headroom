@@ -62,9 +62,17 @@ class Catcher(QObject):
 
     @Slot(object)
     def got(self, result):
+        if result.in_progress:  # the limit readings each refresh sends first (AID-062); this waits for the end
+            return
         self.thread_id = threading.get_ident()
         self.results.append(result)
         self.loop.quit()
+
+
+def finished(results: list):
+    """A refreshed slot that keeps finished refreshes only. Each refresh first sends its limit readings marked in
+    progress (AID-062); the tests of that send collect every refresh themselves."""
+    return lambda result: None if result.in_progress else results.append(result)
 
 
 class RefreshWorkerTest(unittest.TestCase):
@@ -86,7 +94,7 @@ class RefreshWorkerTest(unittest.TestCase):
         )
         self.addCleanup(self.worker.stop)  # closes the database before the folder is removed
         self.results, self.failures = [], []
-        self.worker.refreshed.connect(lambda result: self.results.append(result))
+        self.worker.refreshed.connect(finished(self.results))
         self.worker.failed.connect(lambda error: self.failures.append(error))
 
     def write_session(self, *lines):
@@ -201,7 +209,7 @@ class RefreshWorkerTest(unittest.TestCase):
                 )
                 self.addCleanup(worker.stop)
                 results = []
-                worker.refreshed.connect(results.append)
+                worker.refreshed.connect(finished(results))
 
                 worker.run_cycle()
 
@@ -268,7 +276,7 @@ class RefreshWorkerTest(unittest.TestCase):
         )
         self.addCleanup(again.stop)
         results = []
-        again.refreshed.connect(results.append)
+        again.refreshed.connect(finished(results))
         return again, results
 
     def test_a_restart_reads_only_new_or_changed_files(self):
@@ -566,6 +574,81 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())
         self.assertEqual(self.stored("SELECT count(*) FROM token_usage"), [(1,)])
         self.assertEqual((self.results, self.failures), ([], ["RuntimeError"]))  # reported as before
+
+    def test_the_limit_readings_are_sent_before_the_sessions_are_copied_and_read(self):
+        # Issue #24 (AID-062): a first start copied and read thousands of session files, for minutes, before the limit
+        # cards got anything.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.write_codex()
+        sent, sent_by_copy = [], []
+        self.worker.refreshed.connect(sent.append)
+        real_copy, real_read = worker_module.archive_sessions, worker_module.LimitTracker.refresh
+
+        def copy(*args):
+            sent_by_copy.append(len(sent))
+            return real_copy(*args)
+
+        with (
+            mock.patch.object(worker_module, "archive_sessions", side_effect=copy),
+            mock.patch.object(worker_module.LimitTracker, "refresh", autospec=True, side_effect=real_read) as reads,
+        ):
+            self.worker.run_cycle()
+
+        early, done = sent
+        self.assertEqual(sent_by_copy, [1])  # the readings were sent before the copy started
+        self.assertEqual(reads.call_count, 2)  # each limit file once, so the weekly anchor uses the same reading
+        self.assertTrue(early.in_progress)
+        self.assertEqual((early.limits, early.limit_file_state), (GOOD, "found"))
+        self.assertEqual((early.codex_limits, early.codex_file_state), (CODEX_GOOD, "found"))
+        self.assertEqual((early.refreshed_at, early.totals, early.by_project), (None, (0, 0, 0, 0, 0), []))  # none yet
+        self.assertFalse(done.in_progress)
+        self.assertEqual((done.limits, done.codex_limits, done.totals), (GOOD, CODEX_GOOD, (10, 20, 30, 40, 100)))
+
+    def test_the_early_send_keeps_the_last_finished_refreshs_tokens_and_banner_counts(self):
+        # AID-062: only the limit readings are new until the refresh ends, so the banner's lines do not flicker.
+        self.write_session(assistant("msg_1", "req_1"), '{"not closed"')
+        real = worker_module.archive_sessions
+        with mock.patch.object(worker_module, "archive_sessions", lambda *args: (real(*args)[0], 1)):
+            self.worker.run_cycle()
+        [first] = self.results
+        self.write_status()
+        sent = []
+        self.worker.refreshed.connect(sent.append)
+
+        self.worker.run_cycle()
+
+        early, done = sent
+        self.assertEqual((first.copy_failures, first.format_problems, first.totals[-1]), (1, 1, 100))
+        self.assertEqual(early, first._replace(limits=GOOD, limit_file_state="found", in_progress=True))
+        self.assertEqual((done.copy_failures, done.format_problems, done.in_progress), (0, 1, False))
+
+    def test_a_failed_limit_read_keeps_its_last_reading_and_stops_neither_the_other_nor_the_copy(self):
+        # AID-062: the limit files are read first now, so each read is guarded; the failure is still reported once the
+        # sessions are copied and read, as before.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        self.worker.run_cycle()
+        self.write_codex()
+        self.write_session(assistant("msg_2", "req_2"))
+        real = worker_module.LimitTracker.refresh
+        sent = []
+        self.worker.refreshed.connect(sent.append)
+
+        def claude_fails(tracker):
+            if tracker is self.worker._limits:
+                raise RuntimeError(SECRET)
+            return real(tracker)
+
+        with mock.patch.object(worker_module.LimitTracker, "refresh", autospec=True, side_effect=claude_fails):
+            with self.assertLogs("headroom", level="ERROR") as logs:
+                self.worker.run_cycle()
+
+        [early] = sent
+        self.assertEqual((early.limits, early.codex_limits), (GOOD, CODEX_GOOD))  # Claude's last reading stays
+        self.assertEqual(self.stored("SELECT count(*) FROM token_usage"), [(2,)])  # copied and read
+        self.assertEqual(self.failures, ["RuntimeError"])
+        self.assertNotIn(SECRET, "\n".join(logs.output))
 
     def test_a_restart_whose_archive_refresh_fails_still_shows_the_stored_limits(self):
         # PR #3 review 4: after a restart the limit cards said "No limit data yet" despite a stored reading.
@@ -958,7 +1041,7 @@ class RefreshWorkerTest(unittest.TestCase):
             self.codex_path,
         )
         results = []
-        again.refreshed.connect(results.append)
+        again.refreshed.connect(finished(results))
         try:
             again.run_cycle()
             ids = [row[0] for row in again._con.execute("SELECT message_id FROM token_usage ORDER BY 1").fetchall()]
@@ -971,6 +1054,8 @@ class RefreshWorkerTest(unittest.TestCase):
         # but with no error shown and nothing sent, and the next start copies and reads the files.
         self.write_two_sessions()
         real = archive_module._copy_if_changed
+        sent = []
+        self.worker.refreshed.connect(sent.append)
 
         def copy_then_quit(*args):
             copied = real(*args)
@@ -985,6 +1070,7 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(logs.output, ["INFO:headroom.worker:Refresh stopped early: Headroom is quitting"])
         self.assertEqual((self.results, self.failures), ([], []))
+        self.assertEqual([result.in_progress for result in sent], [True])  # the limit readings, then nothing (AID-062)
         self.assertEqual(len(list((self.archive / PROJECT).iterdir())), 1)  # one whole copy
         self.assertEqual(worker_module.store.read_files(self.worker._con), {})
         self.worker.stop()
@@ -1555,7 +1641,7 @@ class RefreshWorkerTest(unittest.TestCase):
         )
         self.addCleanup(linked.stop)
         results = []
-        linked.refreshed.connect(results.append)
+        linked.refreshed.connect(finished(results))
 
         with self.assertLogs("headroom", "WARNING") as logs:
             linked.run_cycle()

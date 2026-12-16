@@ -9,7 +9,7 @@ Headroom is a personal Windows desktop app for tracking Claude usage. It shows C
 
 ## Status
 
-Early development. The Home, Tokens, and Projects pages show real data. A background refresh archives sessions, stores token counts, and reads limits when the app starts and every minute after that. It has run on real sessions, and its Claude Code token totals match a separate count. Pi Agent's totals, harness, and effort are not yet checked on real data. For published builds, see the [Releases page](https://github.com/DaHokeyPokey/headroom/releases). Version 0.1.0 was released before the app was named Headroom.
+Early development. The Home, Tokens, and Projects pages show real data. A background refresh reads limits, archives sessions, and stores token counts when the app starts and every minute after that. It has run on real sessions, and its Claude Code token totals match a separate count. Pi Agent's totals, harness, and effort are not yet checked on real data. For published builds, see the [Releases page](https://github.com/DaHokeyPokey/headroom/releases). Version 0.1.0 was released before the app was named Headroom.
 
 ## Requirements
 
@@ -28,6 +28,10 @@ uv run python -m headroom
 ## Moving from usageapp (v0.1.0)
 
 Headroom was called usageapp up to version 0.1.0. On its first start, Headroom moves your data from `%LOCALAPPDATA%\usageapp` to `%LOCALAPPDATA%\headroom` by renaming the folder, so nothing is copied or deleted. If both folders already exist, Headroom uses the new one and leaves the old one as it is. Close `usageapp.exe` before you start Headroom for the first time: while it is still running, Headroom moves nothing, asks you to close it, and does not start. Once Headroom has started, you can delete `usageapp.exe`.
+
+## First start of a new version
+
+The first start of Headroom, or of a new version, can take several minutes before the token numbers show. Headroom first copies every Claude Code and Pi Agent session file that is not yet in its archive. When the new version reads session files differently, it then reads every archived file again and rebuilds the token counts. The limit cards fill at once, because each refresh reads the two limit files before it copies anything. When a refresh is still running after a few seconds, the strip above the tabs says "Reading session files. Token numbers update when it finishes.", and the note goes when the refresh ends. Later refreshes read only new or changed files, so they are quick.
 
 ## Build the .exe
 
