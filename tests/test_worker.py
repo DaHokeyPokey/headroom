@@ -950,8 +950,9 @@ class RefreshWorkerTest(unittest.TestCase):
         other = self.session.with_name("sess-2.jsonl")
         other.write_text(json.dumps(assistant("msg_2", "req_2")) + "\n", encoding="utf-8")
 
-    def restart_totals(self) -> tuple:
-        """What a new worker on the same app folder shows after its first refresh."""
+    def after_restart(self) -> tuple:
+        """A new worker on the same app folder, after its first refresh: that refresh's archive error and totals, and
+        the message IDs then stored, so rows read again can be told from rows left from before."""
         again = RefreshWorker(
             self.source, self.pi_source, self.archive, self.root / "app" / "usage.duckdb", self.status_path,
             self.codex_path,
@@ -960,9 +961,10 @@ class RefreshWorkerTest(unittest.TestCase):
         again.refreshed.connect(results.append)
         try:
             again.run_cycle()
+            ids = [row[0] for row in again._con.execute("SELECT message_id FROM token_usage ORDER BY 1").fetchall()]
         finally:
             again.stop()
-        return results[0].archive_error, results[0].totals
+        return results[0].archive_error, results[0].totals, ids
 
     def test_a_stop_during_the_archive_copy_ends_the_refresh_without_a_checkpoint(self):
         # Issue #23 (AID-056): quitting waited for the whole first refresh. A stopped refresh ends like a failed one,
@@ -986,7 +988,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(len(list((self.archive / PROJECT).iterdir())), 1)  # one whole copy
         self.assertEqual(worker_module.store.read_files(self.worker._con), {})
         self.worker.stop()
-        self.assertEqual(self.restart_totals(), (None, (20, 40, 60, 80, 200)))
+        self.assertEqual(self.after_restart(), (None, (20, 40, 60, 80, 200), ["msg_1", "msg_2"]))
 
     def test_a_stop_while_a_rebuild_reads_files_rolls_it_back(self):
         # Issue #23 (AID-056): the stop ends the read between files, and the rebuild's clear and rows roll back as for
@@ -1016,7 +1018,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual(self.failures, [])
         self.assertEqual((worker_module.store.read_files(con), worker_module.store.token_totals(con)), before)
         self.worker.stop()
-        self.assertEqual(self.restart_totals(), (None, (20, 40, 60, 80, 200)))  # msg_9 and msg_2, not msg_1
+        self.assertEqual(self.after_restart(), (None, (20, 40, 60, 80, 200), ["msg_2", "msg_9"]))  # not msg_1
 
     def test_quitting_during_a_refresh_ends_it_early_and_saves_the_close_choice_first(self):
         # Issue #23 (AID-056, AID-048): stop_worker no longer waits for the whole refresh, and a close choice queued
@@ -1055,7 +1057,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIn("INFO:headroom.worker:Refresh stopped early: Headroom is quitting", logs.output)
         self.assertEqual((self.results, self.failures), ([], []))
         self.assertEqual(self.choice_after_restart(), ["quit"])
-        self.assertEqual(self.restart_totals(), (None, (20, 40, 60, 80, 200)))
+        self.assertEqual(self.after_restart(), (None, (20, 40, 60, 80, 200), ["msg_1", "msg_2"]))
 
     def stored(self, sql: str) -> list:
         return self.worker._con.execute(sql).fetchall()
