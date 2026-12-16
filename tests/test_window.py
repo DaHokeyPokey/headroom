@@ -1165,6 +1165,20 @@ class FiveHourAlertsTest(unittest.TestCase):
         after = FIVE_RESET + timedelta(minutes=1)
         self.assertEqual(self.due(5, 30, 60, alerts=alerts, resets_at=next_reset, now=after), [None, 75, 50])
 
+    def test_a_reading_back_on_an_earlier_reset_time_does_not_alert_again(self):
+        # PR #20 review R2 (AID-053): readings can move between two reset times that are both still ahead. Each one
+        # keeps what it sent, and a reset time not seen before is still a new window (AID-049).
+        alerts = FiveHourAlerts()
+        other = FIVE_RESET + timedelta(minutes=30)
+        readings = ((FIVE_RESET, 60), (other, 10), (FIVE_RESET, 60), (other, 60), (FIVE_RESET, 80))
+
+        due = [alerts.due(reading(resets_at, used), BEFORE_RESET) for resets_at, used in readings]
+
+        self.assertEqual(due, [50, None, None, 50, 25])
+        later = FIVE_RESET + timedelta(minutes=1)
+        self.assertIsNone(alerts.due(reading(other, 60), later))
+        self.assertEqual(list(alerts._lowest_sent), [other])  # a window whose reset passed is forgotten
+
     def test_no_alert_without_data_or_when_the_remaining_percent_only_goes_up(self):
         alerts = FiveHourAlerts()
         self.assertIsNone(alerts.due(None, BEFORE_RESET))

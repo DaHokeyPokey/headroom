@@ -126,21 +126,23 @@ class FiveHourAlerts:
     (AID-049)."""
 
     def __init__(self) -> None:
-        self._resets_at: datetime | None = None
-        self._lowest_sent = 101  # above every threshold: none sent in this window yet
+        # Each window's lowest threshold sent, by reset time, so readings that move between two reset times still
+        # ahead alert once per window (AID-053).
+        self._lowest_sent: dict[datetime, int] = {}
 
     def due(self, reading: LimitReading | None, now: datetime) -> int | None:
         """The threshold to alert for now, or None."""
         # A reading kept after its reset (D-026) no longer says what is left.
         if reading is None or reading.resets_at <= now:
             return None
-        if reading.resets_at != self._resets_at:  # a new window re-arms every threshold
-            self._resets_at, self._lowest_sent = reading.resets_at, 101
-        passed = [limit for limit in FIVE_HOUR_ALERTS if percent_left(reading) <= limit < self._lowest_sent]
+        # A window whose reset has passed takes no more readings, so it is forgotten and memory stays small.
+        self._lowest_sent = {resets_at: sent for resets_at, sent in self._lowest_sent.items() if resets_at > now}
+        lowest = self._lowest_sent.get(reading.resets_at, 101)  # 101: a reset time not seen before is a new window
+        passed = [limit for limit in FIVE_HOUR_ALERTS if percent_left(reading) <= limit < lowest]
         if not passed:
             return None
-        self._lowest_sent = min(passed)
-        return self._lowest_sent
+        self._lowest_sent[reading.resets_at] = min(passed)
+        return min(passed)
 
 
 def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> str:
