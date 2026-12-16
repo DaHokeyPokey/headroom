@@ -136,8 +136,10 @@ def children(item: QTreeWidgetItem) -> list[QTreeWidgetItem]:
     return [item.child(index) for index in range(item.childCount())]
 
 
-def reading(resets_at: datetime, percent: float = 62.4) -> LimitReading:
-    return LimitReading(updated_at=local(2026, 11, 13, 11, 58), used_percentage=percent, resets_at=resets_at)
+def reading(
+    resets_at: datetime, percent: float = 62.4, updated_at: datetime = local(2026, 11, 13, 11, 58)
+) -> LimitReading:
+    return LimitReading(updated_at=updated_at, used_percentage=percent, resets_at=resets_at)
 
 
 class FormatTest(unittest.TestCase):
@@ -294,9 +296,10 @@ class MainWindowTest(unittest.TestCase):
         return {label.text() for label in self.window.findChildren(QLabel) if label.text()}
 
     def card_texts(self, name: str) -> list[str]:
-        """The shown texts of the card with this accessible name, top to bottom."""
+        """The shown texts of the card with this accessible name, top to bottom. A hidden label is not shown, whatever
+        its text."""
         card = next(frame for frame in self.window.findChildren(QFrame, "card") if frame.accessibleName() == name)
-        return [label.text() for label in card.findChildren(QLabel) if label.text()]
+        return [label.text() for label in card.findChildren(QLabel) if label.isVisibleTo(card) and label.text()]
 
     def test_starts_with_no_data(self):
         texts = self.texts()
@@ -347,19 +350,21 @@ class MainWindowTest(unittest.TestCase):
         refresh = REFRESH._replace(
             limits={"five_hour": reading(claude_resets), "seven_day": None},
             limit_file_state="found",
-            codex_limits={"five_hour": None, "seven_day": reading(codex_resets, 17)},
+            codex_limits={"five_hour": None, "seven_day": reading(codex_resets, 17, local(2026, 11, 13, 12, 7))},
             codex_file_state="unreadable",
         )
         with mock.patch.object(window_module, "datetime", clock(local(2026, 11, 13, 14, 41))):
             self.window.show_refresh(refresh)
 
-        updated = "Last Updated: 11:58 (2026-11-13)"
         cards = {
-            "Claude 5-hour usage": ["5-hour usage", "62%", "Resets 16:55 (2026-11-13), in 2h 14m", updated],
+            "Claude 5-hour usage": [
+                "5-hour usage", "62%", "Resets 16:55 (2026-11-13), in 2h 14m", "Last Updated: 11:58 (2026-11-13)"
+            ],
             "Claude weekly usage": ["Weekly usage", "—", NO_LIMITS],
             "Codex 5-hour usage": ["5-hour usage", "—", NO_CODEX_LIMITS, CODEX_CANT_READ],
             "Codex weekly usage": [
-                "Weekly usage", "17%", "Resets 09:00 (2026-11-16), in 2d 18h", CODEX_CANT_READ, updated
+                "Weekly usage", "17%", "Resets 09:00 (2026-11-16), in 2d 18h", CODEX_CANT_READ,
+                "Last Updated: 12:07 (2026-11-13)",
             ],
         }
         for name, texts in cards.items():
@@ -949,22 +954,23 @@ class MainWindowTest(unittest.TestCase):
         # PR #3 review: after a failure the countdown froze until the next good refresh.
         resets = local(2026, 11, 13, 16, 55)
         limits = {"five_hour": reading(resets), "seven_day": None}
-        names = ("Claude 5-hour usage", "Codex 5-hour usage")
+        codex_limits = {"five_hour": reading(resets, 30, local(2026, 11, 13, 12, 7)), "seven_day": None}
+        cards = {"Claude 5-hour usage": ("62%", "11:58"), "Codex 5-hour usage": ("30%", "12:07")}
         now = clock(resets - timedelta(minutes=5))
 
         with mock.patch.object(window_module, "datetime", now):
-            self.window.show_refresh(REFRESH._replace(limits=limits, codex_limits=limits))
-            for name in names:
+            self.window.show_refresh(REFRESH._replace(limits=limits, codex_limits=codex_limits))
+            for name in cards:
                 self.assertIn("Resets 16:55 (2026-11-13), in 0h 5m", self.card_texts(name))
             now.current = resets + timedelta(minutes=1)
             self.window.show_failure("OSError")
 
-        for name in names:
+        for name, (percent, updated) in cards.items():
             with self.subTest(card=name):
                 texts = self.card_texts(name)
                 self.assertIn("Reset at 16:55, no reading since", texts)
-                self.assertIn("62%", texts)  # the reading and its stamp stay
-                self.assertIn("Last Updated: 11:58 (2026-11-13)", texts)
+                self.assertIn(percent, texts)  # each agent's reading and its stamp stay
+                self.assertIn(f"Last Updated: {updated} (2026-11-13)", texts)
         self.assertIn(banner_text(2, True), self.texts())
 
     def test_an_archive_failure_shows_new_limits_under_the_failure_banner(self):
