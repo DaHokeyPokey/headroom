@@ -339,6 +339,24 @@ class RefreshWorkerTest(unittest.TestCase):
 
         self.assertEqual(results[0].totals, (10, 20, 30, 40, 100))
 
+    def test_a_zero_filled_line_counted_under_rules_5_is_read_again(self):
+        # Issue #27, AID-057: rules 5 counted a line of NUL bytes a crash left as a format problem, and such a file
+        # never changes, so only the READ_RULES bump clears the banner.
+        self.write_pi(pi_header(), "\0" * 8666, pi_message())
+        real = worker_module.read_pi_rows
+
+        def rules_5(path):
+            return real(path)._replace(problems=1)
+
+        with mock.patch.object(worker_module, "READ_RULES", 5):
+            with mock.patch.object(worker_module, "read_pi_rows", side_effect=rules_5):
+                self.worker.start()
+        again, results = self.restart()
+        again.start()
+
+        self.assertEqual(self.results[0].format_problems, 1)
+        self.assertEqual((results[0].format_problems, results[0].totals), (0, (1, 2, 3, 4, 10)))
+
     def test_a_database_with_token_rows_and_no_checkpoints_is_rebuilt(self):
         # PR #3 review 4: a database from before archived_file (D-048) has token rows and no checkpoints, so nothing
         # marked its rows as stale and the first read added to them: 200 tokens where a clean read gives 100.
