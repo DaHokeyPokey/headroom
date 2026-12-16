@@ -9,16 +9,20 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
 
 from PySide6.QtCharts import QChartView
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFrame,
     QGraphicsTextItem,
     QLabel,
+    QMessageBox,
     QProgressBar,
     QPushButton,
+    QSystemTrayIcon,
     QTableWidget,
     QTabWidget,
     QTreeWidget,
@@ -32,6 +36,8 @@ from headroom.window import (
     NO_MATCH,
     NO_TOKENS,
     NO_WEEK_TOKENS,
+    FiveHourAlerts,
+    ask_close_choice,
     axis_unit,
     banner_text,
     build_main_window,
@@ -887,3 +893,276 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertIn(banner_text(2, False, 1), self.texts())
         self.assertIn(COPY_FAILED, banner_text(2, False, 1))
+
+
+FIVE_RESET = local(2026, 11, 13, 16, 55)
+BEFORE_RESET = FIVE_RESET - timedelta(hours=2, minutes=15)
+
+
+def at(moment: datetime) -> type[datetime]:
+    """A stand-in for window.py's datetime, whose now() is moment."""
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment
+
+    return Clock
+
+
+class FiveHourAlertsTest(unittest.TestCase):
+    """Issue #9: alerts at 75, 50, 25, 10 and 5 percent of Claude's 5-hour limit left."""
+
+    def due(self, *used: float, alerts: FiveHourAlerts | None = None, resets_at: datetime = FIVE_RESET,
+            now: datetime = BEFORE_RESET) -> list[int | None]:
+        """The threshold each made-up reading, in percent used, alerts for."""
+        alerts = alerts or FiveHourAlerts()
+        return [alerts.due(reading(resets_at, percent), now) for percent in used]
+
+    def test_each_threshold_alerts_once_as_the_remaining_percent_falls_past_it(self):
+        self.assertEqual(
+            self.due(10, 25, 30, 25, 50, 60, 75, 80, 90, 92, 95, 99),
+            [None, 75, None, None, 50, None, 25, None, 10, None, 5, None],
+        )
+
+    def test_the_remaining_percent_is_the_one_the_cards_show(self):
+        self.assertEqual(self.due(24.6), [75])  # shown as 25% used
+        self.assertEqual(self.due(24.4), [None])  # shown as 24% used
+
+    def test_a_new_window_rearms_every_threshold(self):
+        alerts = FiveHourAlerts()
+        self.assertEqual(self.due(30, 60, alerts=alerts), [75, 50])
+        next_reset = FIVE_RESET + timedelta(hours=5)
+        after = FIVE_RESET + timedelta(minutes=1)
+        self.assertEqual(self.due(5, 30, 60, alerts=alerts, resets_at=next_reset, now=after), [None, 75, 50])
+
+    def test_no_alert_without_data_or_when_the_remaining_percent_only_goes_up(self):
+        alerts = FiveHourAlerts()
+        self.assertIsNone(alerts.due(None, BEFORE_RESET))
+        self.assertEqual(self.due(24, 20, 10, 0), [None] * 4)
+        self.assertEqual(self.due(60, 40, 20, 0, 60, alerts=alerts), [50, None, None, None, None])
+
+    def test_a_reading_past_several_thresholds_alerts_once_for_the_lowest(self):
+        # D-080: a start, or a jump, past several thresholds sends one alert, and the higher ones count as sent.
+        self.assertEqual(self.due(92, 80, 60, 30, 94, 96), [10, None, None, None, None, 5])
+        self.assertEqual(self.due(10, 80), [None, 25])
+
+    def test_a_reading_kept_after_its_reset_sends_nothing(self):
+        # D-026 keeps the last reading on screen after its reset, but it no longer says what is left.
+        self.assertEqual(self.due(95, now=FIVE_RESET), [None])
+        self.assertEqual(self.due(95, now=FIVE_RESET + timedelta(minutes=1)), [None])
+
+
+@unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
+class TrayTest(unittest.TestCase):
+    """Issue #9: the tray icon and its menu, alerts, the first-close question, and Settings. Here the close choice
+    only reaches a signal; the worker's tests save it, in temporary folders only."""
+
+    def setUp(self):
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(QColor("#ffb547"))
+        self.icon = QIcon(pixmap)  # a made-up icon, standing in for the one __main__.py loads
+        APP.setWindowIcon(self.icon)
+        self.addCleanup(APP.setWindowIcon, QIcon())
+        with mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            self.window = build_main_window()
+        self.addCleanup(self.window.deleteLater)
+        self.addCleanup(self.window.hide)
+        self.saved = []
+        self.window.close_choice_chosen.connect(self.saved.append)
+        self.messages = mock.patch.object(self.window.tray, "showMessage").start()  # no real notification
+        self.quit_patch = mock.patch.object(self.window, "quit_app")
+        self.quits = self.quit_patch.start()
+        self.addCleanup(mock.patch.stopall)
+        self.window.show()
+
+    def menu_action(self, text: str):
+        return next(action for action in self.window.tray.contextMenu().actions() if action.text() == text)
+
+    def close(self, answer: str | None = None) -> bool:
+        """Close the window, answering the first-close question with answer if it is asked. True if it asked."""
+        with mock.patch.object(window_module, "ask_close_choice", return_value=answer) as ask:
+            self.window.close()
+        return ask.called
+
+    def settings(self) -> tuple[QDialog, QComboBox]:
+        self.menu_action("Settings").trigger()
+        dialog = self.window.findChild(QDialog)
+        return dialog, dialog.findChild(QComboBox)
+
+    def test_the_tray_has_the_app_icon_and_a_menu(self):
+        tray = self.window.tray
+        self.assertTrue(tray.isVisible())
+        self.assertEqual(tray.icon().cacheKey(), self.icon.cacheKey())  # the icon already loaded, not read again
+        actions = [action.text() for action in tray.contextMenu().actions()]
+        self.assertEqual(actions, ["Show Headroom", "Settings", "Quit"])
+
+    def test_the_tooltip_shows_what_is_left_of_each_limit(self):
+        self.assertEqual(self.window.tray.toolTip(), "Headroom\n5-hour: no data yet\nWeekly: no data yet")
+        limits = {"five_hour": reading(FIVE_RESET, 62.4), "seven_day": reading(local(2026, 11, 16, 20, 0), 20)}
+
+        with mock.patch.object(window_module, "datetime", at(BEFORE_RESET)):
+            self.window.show_refresh(REFRESH._replace(limits=limits))
+
+        self.assertEqual(self.window.tray.toolTip(), "Headroom\n5-hour: 38% left\nWeekly: 80% left")
+
+    def test_a_refresh_past_a_threshold_sends_one_windows_notification(self):
+        def refresh(used: float):
+            limits = {"five_hour": reading(FIVE_RESET, used), "seven_day": None}
+            self.window.show_refresh(REFRESH._replace(limits=limits))
+
+        with mock.patch.object(window_module, "datetime", at(BEFORE_RESET)):
+            refresh(20)
+            refresh(60)
+            self.window.show_failure("OSError")  # the last reading, drawn again, sends nothing new
+            refresh(61)
+
+        self.messages.assert_called_once_with(
+            "40% of Claude's 5-hour limit left", "Resets in 2h 15m", QSystemTrayIcon.MessageIcon.Warning
+        )
+
+    def test_the_first_close_asks_and_hide_keeps_headroom_running_in_the_tray(self):
+        self.assertTrue(self.close("hide"))
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(self.saved, ["hide"])
+        self.window.show()
+
+        self.assertFalse(self.close())  # remembered: hidden again without asking
+
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(self.saved, ["hide"])
+        self.quits.assert_not_called()
+
+    def test_the_first_close_asks_and_quit_saves_it_and_quits(self):
+        self.assertTrue(self.close("quit"))
+
+        self.assertEqual(self.saved, ["quit"])
+        self.quits.assert_called_once()
+
+    def test_dismissing_the_question_keeps_the_window_open_and_saves_nothing(self):
+        self.window.show_close_choice("")  # the worker found no saved answer
+        self.assertTrue(self.close(None))
+
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.saved, [])
+        self.quits.assert_not_called()
+        self.assertTrue(self.close("hide"))  # it asks again on the next close
+
+    def test_a_saved_hide_hides_without_asking(self):
+        self.window.show_close_choice("hide")
+
+        self.assertFalse(self.close("quit"))
+
+        self.assertFalse(self.window.isVisible())
+        self.quits.assert_not_called()
+        self.assertEqual(self.saved, [])  # loaded, so not saved again
+
+    def test_a_saved_quit_quits_without_asking(self):
+        self.window.show_close_choice("quit")
+
+        self.assertFalse(self.close("hide"))
+
+        self.quits.assert_called_once()
+        self.assertEqual(self.saved, [])
+
+    def test_an_answer_given_before_the_saved_choice_arrives_stands(self):
+        # AID-048: until the worker's load arrives a close counts as unanswered, and a late load changes nothing.
+        self.assertTrue(self.close("hide"))
+        self.window.show_close_choice("quit")
+        self.window.show()
+
+        self.assertFalse(self.close())
+
+        self.assertFalse(self.window.isVisible())
+        self.quits.assert_not_called()
+
+    def test_settings_changes_the_choice_for_the_next_close(self):
+        dialog, choice = self.settings()
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(choice.currentIndex(), -1)  # not answered yet
+        self.assertEqual(choice.placeholderText(), "Ask the next time the window is closed")
+
+        choice.setCurrentIndex(choice.findText("Quit Headroom"))
+
+        self.assertEqual(self.saved, ["quit"])
+        self.assertFalse(self.close("hide"))
+        self.quits.assert_called_once()
+
+    def test_settings_opens_on_the_saved_choice(self):
+        self.window.show_close_choice("hide")
+
+        _, choice = self.settings()
+
+        self.assertEqual(choice.currentText(), "Hide Headroom to the tray")
+        self.assertEqual(self.saved, [])  # opening it saves nothing
+
+    def test_show_headroom_brings_the_hidden_window_back(self):
+        self.window.show_close_choice("hide")
+        self.close()
+
+        self.menu_action("Show Headroom").trigger()
+
+        self.assertTrue(self.window.isVisible())
+
+    def test_quit_in_the_menu_quits_without_asking_or_hiding(self):
+        self.quit_patch.stop()  # the real quit_app, with only the app's own quit faked
+        with mock.patch.object(window_module.QApplication, "quit") as app_quit:
+            self.menu_action("Quit").trigger()
+            asked = self.close()  # the app closes its windows on the way out
+
+        app_quit.assert_called_once()
+        self.assertFalse(asked)
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(self.saved, [])
+
+    def test_the_question_gives_hide_or_quit_and_esc_or_its_close_button_dismisses_it(self):
+        def answer(act) -> str | None:
+            QTimer.singleShot(0, lambda: act(QApplication.activeModalWidget()))
+            guard = QTimer(singleShot=True)  # a broken test fails instead of hanging
+            guard.timeout.connect(lambda: [w.done(0) for w in APP.topLevelWidgets() if isinstance(w, QMessageBox)])
+            guard.start(5_000)
+            try:
+                return ask_close_choice(self.window)
+            finally:
+                guard.stop()
+
+        def click(text: str):
+            return lambda box: next(button for button in box.buttons() if button.text() == text).click()
+
+        self.assertEqual(answer(click("Hide to tray")), "hide")
+        self.assertEqual(answer(click("Quit")), "quit")
+        self.assertIsNone(answer(lambda box: QTest.keyClick(box, Qt.Key.Key_Escape)))
+        self.assertIsNone(answer(lambda box: box.close()))
+
+    def test_the_menu_settings_and_question_get_the_dark_style(self):
+        # QWidget text is light, so a window left on the system's light background would be unreadable.
+        style = Path(window_module.__file__).with_name("style.qss").read_text(encoding="utf-8")
+        self.assertIn("QDialog", style)  # Settings and the first-close question, a QMessageBox
+        self.assertIn("QMenu", style)
+
+
+@unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
+class NoTrayTest(unittest.TestCase):
+    def test_with_no_system_tray_closing_quits_without_asking(self):
+        # AID-049: no tray, so nothing to hide to and nowhere to show an alert.
+        with (
+            mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False),
+            self.assertLogs(window_module.log, "INFO") as logs,
+        ):
+            window = build_main_window()
+        self.addCleanup(window.deleteLater)
+        window.show()
+
+        with (
+            mock.patch.object(window, "quit_app") as quits,
+            mock.patch.object(window_module, "ask_close_choice") as ask,
+        ):
+            window.close()
+
+        self.assertIsNone(window.tray)
+        self.assertEqual(
+            logs.output, ["INFO:headroom.window:No system tray, so closing the window quits and no alerts are shown"]
+        )
+        ask.assert_not_called()
+        quits.assert_called_once()
+        self.assertFalse(window.isVisible())

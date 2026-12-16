@@ -39,7 +39,7 @@ This writes `dist\Headroom.exe`, a single file that runs without Python or uv in
 
 ## Project layout
 
-- `src/headroom/window.py`: main window, the four pages, and how numbers, times, and empty states are shown
+- `src/headroom/window.py`: main window, the four pages, the tray icon with its alerts and menu, the Settings window, and how numbers, times, and empty states are shown
 - `src/headroom/style.qss`: colors, fonts, and rounded corners. Qt Charts ignores it, so the Tokens graph's colors are in `window.py`
 - `src/headroom/headroom.ico`: the app icon for the window, the taskbar, and the .exe, made from `assets/headroom-icon.svg`
 - `src/headroom/paths.py`: where session files and app data live, and the link check
@@ -47,7 +47,7 @@ This writes `dist\Headroom.exe`, a single file that runs without Python or uv in
 - `src/headroom/sessions.py`: turns archived session files into token rows, each with its tool (`claude-code` or `pi`) and its effort or thinking level
 - `src/headroom/store.py`: DuckDB tables, the queries behind the totals, and which archived files have been read, so a restart reads only new or changed ones
 - `src/headroom/limits.py`: reads the 5-hour and weekly limits from Claude Code's `statusline-last.json` and Codex's `codex-limit-last.json`
-- `src/headroom/worker.py`: the background refresh, which runs the steps above every minute off the interface thread
+- `src/headroom/worker.py`: the background refresh, which runs the steps above every minute off the interface thread, and loads and saves the close choice
 - `src/headroom/__main__.py`: startup, the one-time move of v0.1.0's data, the lock that stops a second copy, the log, and the link from the refresh to the window
 - `pi/codex-limit-file.js`: the Pi extension that saves Codex's limits for Headroom (see Codex limits from Pi). It is not part of the .exe
 - `assets/`: the logo and the README banners, as SVG
@@ -67,6 +67,14 @@ The tests for `pi/codex-limit-file.js` run it under Node with a temporary home f
 
 Each Codex reply carries its 5-hour limit, its weekly limit, or both, and Pi Agent 1.10 or newer hands them to extensions. To let Headroom see them, copy `pi/codex-limit-file.js` from this repository into `~/.pi/agent/extensions/` and restart Pi. It needs no other plugin. The extension only listens: when a Codex reply brings new numbers, it saves them to `~/.pi/agent/codex-limit-last.json`, and Headroom reads that file on every refresh and stores the readings next to Claude's. The extension makes no network calls and never reads Pi's login, `auth.json`, your email, or your plan. The Codex numbers update only while you use Codex in Pi. Headroom keeps the last good reading for each window, so a reply that carries only one window leaves the other as it was, and between Codex sessions both stay at their last values. Headroom stores the Codex readings but does not show them yet.
 
+## Tray, alerts, and closing the window
+
+While Headroom runs, its icon sits in the Windows system tray. Point at it to see how much of Claude's 5-hour and weekly limits is left. Right-click it for Show Headroom, which brings the window back, Settings, and Quit.
+
+Headroom sends a Windows notification when Claude's 5-hour limit is down to 75%, 50%, 25%, 10%, and 5% left, counted from the percent used that the Home and Limits pages show. Each one alerts once per 5-hour window, and the next window starts them over. When Headroom starts, or a reading arrives, already past several of them, it sends one alert, for the lowest, and skips the higher ones for that window. Alerts come from the readings the refresh already brings, so one can take up to a minute to show. After a 5-hour reset with no new reading, no alert is sent until a new reading arrives. Alerts cover Claude's 5-hour limit only, not the weekly limit or Codex.
+
+The first time you close the window, Headroom asks whether to keep running in the tray or quit, and remembers your answer, also after a restart. Press Esc to keep the window open without answering. To change the answer later, choose Settings in the tray icon's menu. While the window is hidden, starting Headroom again only says that it is already running: use Show Headroom in the tray menu instead. If Windows has no system tray, closing the window quits Headroom, and no alerts are shown.
+
 ## Tokens page
 
 The Tokens page shows the all-time token totals and a line graph of tokens per day across one weekly limit window: the 7 days ending at Claude's weekly limit reset, so it lines up with the Weekly usage card. Each day is the 24 hours that start at the reset's time of day, and its total counts input, output, cache read, and cache write tokens, like the total card. Group by draws one line per model and effort (the default), per harness (Claude Code or Pi), or per project, with the largest total first. Previous week and Next week step one week at a time, back to the week of the first token and forward to the current window. Before the app has a weekly limit reading, the graph shows the 7 days ending now. When the last weekly reset has passed with no new reading, the graph moves it forward by whole weeks. When an archive refresh fails, the graph keeps its last good week. In both cases its week can differ from the Weekly usage card.
@@ -85,4 +93,4 @@ Press Tab to focus the tab bar, then use the Left and Right arrow keys to switch
 
 ## Privacy
 
-The app reads only `statusline-last.json` and the `projects/` folder under `~/.claude`, and only the `agent/sessions/` folder and `agent/codex-limit-last.json` under `~/.pi`. It never opens the Claude login credentials or Pi's `auth.json`, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\headroom\`: the session archive (Pi Agent's sessions are in its `pi\` folder), the DuckDB file, the lock file, and a log that holds counts and file names only. The archive can contain secrets from past Claude Code and Pi Agent sessions, so keep that folder out of any Git repo or cloud-synced folder.
+The app reads only `statusline-last.json` and the `projects/` folder under `~/.claude`, and only the `agent/sessions/` folder and `agent/codex-limit-last.json` under `~/.pi`. It never opens the Claude login credentials or Pi's `auth.json`, and it uses no external services. All app data stays on your machine in `%LOCALAPPDATA%\headroom\`: the session archive (Pi Agent's sessions are in its `pi\` folder), the DuckDB file, the lock file, `settings.json` with your close choice, and a log that holds counts and file names only. The archive can contain secrets from past Claude Code and Pi Agent sessions, so keep that folder out of any Git repo or cloud-synced folder.

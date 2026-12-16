@@ -1,6 +1,7 @@
 """The background refresh: archive, read, store, and limit steps on a timer, off the UI thread."""
 
 import hashlib
+import json
 import logging
 import os
 from collections.abc import Iterator
@@ -21,6 +22,7 @@ log = logging.getLogger(__name__)
 REFRESH_MS = 60_000
 WEEK = timedelta(days=7)
 PI_FOLDER = "pi"  # Pi's sessions are archived here, so no archived Claude Code file moves (AID-015)
+CLOSE_CHOICES = ("hide", "quit")  # what closing the window does once the owner has answered (D-079)
 
 
 class Refresh(NamedTuple):
@@ -46,6 +48,7 @@ class RefreshWorker(QObject):
 
     refreshed = Signal(object)  # a Refresh
     failed = Signal(str)  # the error type only: an error message could quote file contents
+    close_choice_loaded = Signal(str)  # a CLOSE_CHOICES value, or "" when not answered yet (AID-048)
 
     def __init__(
         self, source: Path, pi_source: Path, archive: Path, db_path: Path, status_path: Path, codex_path: Path,
@@ -58,6 +61,7 @@ class RefreshWorker(QObject):
         self._db_path = db_path
         self._status_path = status_path
         self._codex_path = codex_path
+        self._settings = db_path.with_name("settings.json")  # the close choice, in the app folder (AID-048)
         self._interval_ms = interval_ms
         self._timer: QTimer | None = None
         self._con = None
@@ -72,7 +76,8 @@ class RefreshWorker(QObject):
 
     @Slot()
     def start(self) -> None:
-        """Refresh now, then on every tick."""
+        """Send the saved close choice, then refresh now and on every tick."""
+        self.close_choice_loaded.emit(_load_close_choice(self._settings))
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.run_cycle)
         self._timer.start(self._interval_ms)
@@ -86,6 +91,15 @@ class RefreshWorker(QObject):
         if self._con is not None:
             self._con.close()
             self._con = None
+
+    @Slot(str)
+    def save_close_choice(self, choice: str) -> None:
+        """Save the owner's close choice. Queued from the window, so it runs on this thread, and before a stop sent
+        after it (AID-048). A failure is logged, and the next start asks again."""
+        try:
+            _save_close_choice(self._settings, choice)
+        except OSError as exc:
+            log.warning("The close choice was not saved: %s", type(exc).__name__)
 
     @Slot()
     def run_cycle(self) -> None:
@@ -390,3 +404,35 @@ def _require_archive(archive: Path) -> None:
 
 def _raise(exc: OSError) -> None:
     raise exc
+
+
+def _load_close_choice(path: Path) -> str:
+    """The saved close choice, or "" when there is none: a missing, linked, unreadable or invalid file counts as not
+    answered, so the next close asks again (AID-048)."""
+    try:
+        if is_link_entry(path.lstat()):
+            raise OSError("settings.json is a link")  # never read through one (D-033)
+        choice = json.loads(path.read_text(encoding="utf-8"))["on_close"]
+        if choice not in CLOSE_CHOICES:
+            raise ValueError("not a close choice")
+    except (OSError, ValueError, LookupError, TypeError) as exc:
+        log.info("No saved close choice: %s", type(exc).__name__)  # the type only: never the file's text
+        return ""
+    return choice
+
+
+def _save_close_choice(path: Path, choice: str) -> None:
+    """Write the close choice through a temporary file and a replace, as the archive copies (D-033)."""
+    if is_link(path.parent):
+        raise OSError("the app folder is a link")
+    # A leftover is removed first (unlink deletes a link itself, never its target), then the file is created
+    # exclusively, so a link planted at the temp path is never followed. os.replace swaps a linked settings.json
+    # itself, never its target.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        with open(tmp, "x", encoding="utf-8") as f:
+            json.dump({"on_close": choice}, f)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)

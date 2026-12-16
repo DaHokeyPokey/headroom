@@ -1,24 +1,30 @@
 import html
+import logging
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from itertools import zip_longest
 from pathlib import PureWindowsPath
 
 from PySide6.QtCharts import QBarCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, Slot
-from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, Signal, Slot
+from PySide6.QtGui import QCloseEvent, QColor, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QSystemTrayIcon,
     QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
@@ -27,7 +33,9 @@ from PySide6.QtWidgets import (
 )
 
 from headroom.limits import LimitReading
-from headroom.worker import Refresh
+from headroom.worker import CLOSE_CHOICES, Refresh
+
+log = logging.getLogger(__name__)
 
 NO_TOKENS = "No token data yet"
 NO_MATCH = "No tokens match these filters"
@@ -55,6 +63,9 @@ FILTERS = ("Model", "Effort", "Harness")  # the Projects tab's filters, in store
 TEXT, MUTED, LINE = "#e8eaf0", "#8b93a7", "#2a2e38"
 LINE_COLORS = ("#7c8cff", "#ffb547", TEXT, MUTED)  # accent, amber, text, muted, largest week total first
 LINE_STYLES = (Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine)  # each round of the colours
+FIVE_HOUR_ALERTS = (75, 50, 25, 10, 5)  # percent of Claude's 5-hour limit left (issue #9, D-078)
+CLOSE_TEXTS = ("Hide Headroom to the tray", "Quit Headroom")  # Settings' names for CLOSE_CHOICES, in order
+ASK_ON_CLOSE = "Ask the next time the window is closed"
 
 # Puts one refresh, or None before the first one, on screen.
 Show = Callable[[Refresh | None, datetime], None]
@@ -98,6 +109,42 @@ def limit_view(
     percent = round(reading.used_percentage)
     note = reset_note(window, reading.resets_at, now, detailed)
     return f"{percent}%", percent, note, file_line, stamp(reading.updated_at)
+
+
+def percent_left(reading: LimitReading) -> int:
+    """What is left of a limit, as the cards show it: 100 less their rounded percent used."""
+    return 100 - round(reading.used_percentage)
+
+
+def tray_tip(limits: dict[str, LimitReading | None]) -> str:
+    lines = ["Headroom"]
+    for window, name in (("five_hour", "5-hour"), ("seven_day", "Weekly")):
+        reading = limits.get(window)
+        lines.append(f"{name}: {percent_left(reading)}% left" if reading else f"{name}: no data yet")
+    return "\n".join(lines)
+
+
+class FiveHourAlerts:
+    """Which 5-hour alert to send: each threshold once per 5-hour window, which is one resets_at, and only the lowest
+    when a reading passes several (D-080). Kept in memory only, so a restart alerts once for the lowest passed
+    (AID-049)."""
+
+    def __init__(self) -> None:
+        self._resets_at: datetime | None = None
+        self._lowest_sent = 101  # above every threshold: none sent in this window yet
+
+    def due(self, reading: LimitReading | None, now: datetime) -> int | None:
+        """The threshold to alert for now, or None."""
+        # A reading kept after its reset (D-026) no longer says what is left.
+        if reading is None or reading.resets_at <= now:
+            return None
+        if reading.resets_at != self._resets_at:  # a new window re-arms every threshold
+            self._resets_at, self._lowest_sent = reading.resets_at, 101
+        passed = [limit for limit in FIVE_HOUR_ALERTS if percent_left(reading) <= limit < self._lowest_sent]
+        if not passed:
+            return None
+        self._lowest_sent = min(passed)
+        return self._lowest_sent
 
 
 def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> str:
@@ -544,15 +591,52 @@ def projects_page() -> tuple[QWidget, list[Show]]:
 class MainWindow(QMainWindow):
     """Puts each refresh on screen. Its slots are queued from the worker's signals, so they run on the UI thread."""
 
+    close_choice_chosen = Signal(str)  # the owner's answer, queued to the worker, which saves it (AID-048)
+
     def __init__(self, banner: QLabel, shows: list[Show]):
         super().__init__()
         self._banner = banner
         self._shows = shows
         self._last: Refresh | None = None  # the last good refresh, drawn again when one fails
+        self.tray: QSystemTrayIcon | None = None  # None with no system tray: closing quits (AID-049)
+        self.close_choice = ""  # not answered until the worker's load arrives or the owner answers (AID-048)
+        self._quitting = False
 
     # Pages, cards, and labels ignore clicks, so a click on any of them lands here.
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Hide to the tray or quit, as the owner chose. The first close asks (D-079); with no tray it quits."""
+        if self.tray is not None and not self._quitting:
+            if not self.close_choice:
+                answer = ask_close_choice(self)
+                if answer is None:  # dismissed: the window stays and nothing is saved (AID-049)
+                    event.ignore()
+                    return
+                self.set_close_choice(answer)
+            if self.close_choice == "hide":
+                event.ignore()
+                self.hide()
+                return
+        event.accept()
+        if not self._quitting:
+            self.quit_app()
+
+    def quit_app(self) -> None:
+        self._quitting = True  # so the window, closed on the way out, neither asks nor hides
+        QApplication.quit()
+
+    @Slot(str)
+    def show_close_choice(self, choice: str) -> None:
+        """The worker's saved close choice. An answer given before it arrived stands."""
+        if not self.close_choice:
+            self.close_choice = choice
+
+    def set_close_choice(self, choice: str) -> None:
+        """Use the owner's answer from now on, and have the worker save it."""
+        self.close_choice = choice
+        self.close_choice_chosen.emit(choice)
 
     @Slot(object)
     def show_refresh(self, refresh: Refresh) -> None:
@@ -572,6 +656,78 @@ class MainWindow(QMainWindow):
         now = datetime.now(UTC)
         for show in self._shows:
             show(refresh, now)
+
+
+def bring_up(widget: QWidget) -> None:
+    """Show a window, also one hidden to the tray or minimized, in front."""
+    widget.showNormal()
+    widget.raise_()
+    widget.activateWindow()
+
+
+def ask_close_choice(parent: QWidget) -> str | None:
+    """The first-close question (D-079): "hide", "quit", or None when Esc or its close button dismisses it."""
+    box = QMessageBox(
+        QMessageBox.Icon.Question,
+        "Headroom",
+        "When you close the window, should Headroom keep running in the system tray, or quit?",
+        parent=parent,
+        informativeText="Headroom remembers your answer. To change it, choose Settings in the tray icon's menu.",
+    )
+    answers = {
+        box.addButton("Hide to tray", QMessageBox.ButtonRole.AcceptRole): "hide",
+        box.addButton("Quit", QMessageBox.ButtonRole.DestructiveRole): "quit",
+    }
+    box.addButton(QMessageBox.StandardButton.Cancel)  # what Esc and the close button pick
+    box.exec()
+    return answers.get(box.clickedButton())
+
+
+def settings_window(window: MainWindow) -> Callable[[], None]:
+    """Builds the small Settings window, and returns what opens it on the current close choice (D-079)."""
+    dialog = QDialog(window, windowTitle="Headroom settings")
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(20, 18, 20, 18)
+    layout.setSpacing(10)
+    layout.addWidget(QLabel("When the window is closed", objectName="cardTitle"))
+    choice = QComboBox(accessibleName="When the window is closed", placeholderText=ASK_ON_CLOSE)
+    choice.addItems(CLOSE_TEXTS)
+    # Opening sets the box with its signals blocked, so only the owner's picks are saved.
+    choice.currentIndexChanged.connect(lambda index: window.set_close_choice(CLOSE_CHOICES[index]))
+    layout.addWidget(choice)
+
+    def open_settings() -> None:
+        with QSignalBlocker(choice):
+            choice.setCurrentIndex(CLOSE_CHOICES.index(window.close_choice) if window.close_choice else -1)
+        bring_up(dialog)
+
+    return open_settings
+
+
+def tray_menu(window: MainWindow) -> QMenu:
+    menu = QMenu(window)
+    menu.addAction("Show Headroom", lambda: bring_up(window))
+    menu.addAction("Settings", settings_window(window))
+    menu.addAction("Quit", window.quit_app)
+    return menu
+
+
+def tray_show(tray: QSystemTrayIcon) -> Show:
+    """The tray's tooltip and Claude's 5-hour alerts, from the readings the window already gets (AID-049)."""
+    alerts = FiveHourAlerts()
+
+    def show(refresh: Refresh | None, now: datetime) -> None:
+        limits = refresh.limits if refresh else {}
+        tray.setToolTip(tray_tip(limits))
+        five_hour = limits.get("five_hour")
+        if alerts.due(five_hour, now):
+            tray.showMessage(
+                f"{percent_left(five_hour)}% of Claude's 5-hour limit left",
+                reset_note("five_hour", five_hour.resets_at, now),
+                QSystemTrayIcon.MessageIcon.Warning,
+            )
+
+    return show
 
 
 def build_main_window() -> MainWindow:
@@ -595,6 +751,14 @@ def build_main_window() -> MainWindow:
     window.setWindowTitle("Headroom")
     window.setCentralWidget(central)
     window.resize(920, 640)
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        # The icon __main__.py loaded for the window, so headroom.ico is never read again (AID-049).
+        window.tray = QSystemTrayIcon(QApplication.windowIcon(), window)
+        window.tray.setContextMenu(tray_menu(window))
+        shows.append(tray_show(window.tray))
+        window.tray.show()
+    else:
+        log.info("No system tray, so closing the window quits and no alerts are shown")
     now = datetime.now(UTC)
     for show in shows:
         show(None, now)  # the no-data state until the first refresh arrives
