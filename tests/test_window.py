@@ -1,6 +1,10 @@
 """Page tests. Made-up readings and counts only, never real data."""
 
+import json
 import os
+import tempfile
+import threading
+import time
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -9,7 +13,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no window on screen, and no display needed
 
 from PySide6.QtCharts import QChartView
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QThread, QTimer
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -32,6 +36,8 @@ from PySide6.QtWidgets import (
 )
 
 from headroom import window as window_module
+from headroom import worker as worker_module
+from headroom.__main__ import stop_worker
 from headroom.limits import LimitReading
 from headroom.window import (
     NO_CODEX_LIMITS,
@@ -56,7 +62,9 @@ from headroom.window import (
     week_lines,
     week_title,
 )
-from headroom.worker import Refresh
+from headroom.worker import Refresh, RefreshWorker
+from tests.test_limits import CODEX, status
+from tests.test_sessions import assistant
 
 APP = QApplication.instance() or QApplication([])
 
@@ -1541,3 +1549,77 @@ class NoTrayTest(unittest.TestCase):
         ask.assert_not_called()
         quits.assert_called_once()
         self.assertFalse(window.isVisible())
+
+
+def wait_until(condition, seconds: float = 30) -> bool:
+    """Process UI events until condition holds, or False once the time is up."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        APP.processEvents()
+        time.sleep(0.01)  # lets a worker thread's Python run; QTest.qWait starved it, so the test took seconds
+    return True
+
+
+@unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
+class WorkerToWindowTest(unittest.TestCase):
+    """The real worker on its own thread, wired to the window as __main__.main does, on made-up files only."""
+
+    def test_the_limit_cards_and_the_note_show_while_the_session_read_is_held(self):
+        # PR #30 review R2: the early send, its queued delivery, and the delayed note, end to end.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        session = root / ".claude" / "projects" / "D--made-up" / "sess-1.jsonl"
+        session.parent.mkdir(parents=True)
+        session.write_text(json.dumps(assistant()) + "\n", encoding="utf-8")
+        status_path = root / ".claude" / "statusline-last.json"
+        status_path.write_text(json.dumps(status()), encoding="utf-8")
+        codex_path = root / ".pi" / "agent" / "codex-limit-last.json"
+        codex_path.parent.mkdir(parents=True)
+        codex_path.write_text(json.dumps(CODEX), encoding="utf-8")
+        window = build_main_window()
+        self.addCleanup(window.deleteLater)
+        worker = RefreshWorker(
+            session.parent.parent, root / ".pi" / "agent" / "sessions", root / "app" / "archive",
+            root / "app" / "usage.duckdb", status_path, codex_path,
+        )
+        worker.refreshed.connect(window.show_refresh)
+        worker.failed.connect(window.show_failure)
+        worker.close_choice_loaded.connect(window.show_close_choice)
+        window.close_choice_chosen.connect(worker.save_close_choice)
+        thread = QThread()
+        worker.moveToThread(thread)
+        thread.started.connect(worker.start)
+        banner = window.findChild(QLabel, "banner")
+        reading, gate = threading.Event(), threading.Event()
+        real = worker_module.read_token_rows
+
+        def held_read(archive, path):
+            reading.set()
+            gate.wait(30)  # bounded, so a broken test cannot hang the run
+            return real(archive, path)
+
+        def texts() -> set[str]:
+            return {label.text() for label in window.findChildren(QLabel)}
+
+        limits = {"17%", "31%", "42%", "12%"}  # Claude's 5-hour and weekly, then Codex's, as used
+        with (
+            mock.patch.object(worker_module, "read_token_rows", side_effect=held_read),
+            mock.patch.object(window_module, "READING_NOTE_MS", 50),
+        ):
+            thread.start()
+            try:
+                self.assertTrue(wait_until(lambda: reading.is_set() and limits <= texts() and READING in banner.text()))
+                self.assertIn(NO_TOKENS, texts())  # the token numbers wait for the read
+                gate.set()
+                self.assertTrue(wait_until(lambda: READING not in banner.text()))
+            finally:  # also after a failed assertion, so no thread is left running
+                gate.set()
+                stop_worker(worker, thread)
+
+        self.assertEqual(banner.text(), "")
+        self.assertTrue(limits <= texts())
+        self.assertIn("100", texts())  # the token total
+        self.assertNotIn(NO_TOKENS, texts())
