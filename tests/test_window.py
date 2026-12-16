@@ -294,6 +294,15 @@ class WeekTest(unittest.TestCase):
                 self.assertEqual(axis_unit(top), unit)
 
 
+# The fullest Home: readings in both rows, a file line and a stamp on every limit card (both limit files are
+# missing), and a two-line banner.
+FULLEST_HOME = REFRESH._replace(
+    limits={"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": reading(local(2026, 11, 16, 9))},
+    codex_limits={"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": reading(local(2026, 11, 16, 9))},
+    copy_failures=1,
+)
+
+
 @unittest.skipUnless(isinstance(APP, QApplication), "needs a QApplication, but a QCoreApplication was created first")
 class MainWindowTest(unittest.TestCase):
     def setUp(self):
@@ -385,23 +394,23 @@ class MainWindowTest(unittest.TestCase):
                 APP.processEvents()
                 self.assertGreaterEqual(tabs.widget(index).height(), tabs.widget(index).minimumSizeHint().height())
 
-    def short_full_home(self, available_height: int = 680):
-        """A short free area, 680 px unless given, and the fullest Home: readings in both rows, a file line and a
-        stamp on every limit card (both limit files are missing), and a two-line banner. Returns the window and Home's
-        scroll area, on screen."""
-        window = self.styled_window(available_height)
-        limits = {"five_hour": reading(local(2026, 11, 13, 16, 55)), "seven_day": reading(local(2026, 11, 16, 9))}
-        window.show_refresh(REFRESH._replace(limits=limits, codex_limits=limits, copy_failures=1))
+    def short_full_home(self, client_height: int = 680):
+        """The fullest Home in a window no higher inside than client_height, 680 px unless given. The free area that
+        bounds the window's size leaves out the title bar and borders, which offscreen windows barely have. Returns
+        the window and Home's scroll area, on screen."""
+        window = self.styled_window(client_height)
+        window.show_refresh(FULLEST_HOME)
         return window, self.home_on_screen(window)
 
-    def test_home_scrolls_on_a_short_screen_so_its_bottom_cards_stay_in_reach(self):
+    def test_home_scrolls_in_a_short_window_so_its_bottom_cards_stay_in_reach(self):
         # PR #19 review 1 (AID-045): at 150% on a 1080p screen, the fixed 920x780 window cut off Home's token cards.
-        # With only its limit cards (D-085), the fullest Home fits a 680 px free area, and a 560 px one scrolls.
-        for available, scrolls in ((680, False), (560, True)):
-            with self.subTest(available=available):
-                window, home = self.short_full_home(available)
+        # With only its limit cards (D-085), the fullest Home fits a 680 px client height, and a 560 px one scrolls.
+        # These are client heights: test_a_short_work_area_holds_the_whole_frame_and_every_page fits the frame.
+        for client, scrolls in ((680, False), (560, True)):
+            with self.subTest(client_height=client):
+                window, home = self.short_full_home(client)
 
-                self.assertLessEqual(window.height(), available)
+                self.assertLessEqual(window.height(), client)
                 self.assertEqual(home.verticalScrollBar().isVisible(), scrolls)
                 self.assertIsInstance(home, QScrollArea)
                 self.assertEqual(home.frameShape(), QFrame.Shape.NoFrame)
@@ -414,9 +423,43 @@ class MainWindowTest(unittest.TestCase):
                     bottom = card.mapTo(home.viewport(), card.rect().bottomLeft()).y()
                     self.assertLess(bottom, home.viewport().height(), name)
 
+    def test_a_short_work_area_holds_the_whole_frame_and_every_page(self):
+        # PR #25 review 1: as __main__.py does, show the window, then fit it, then the fullest refresh arrives. The
+        # work area is 1080p at 150% less the taskbar. The frame is 8 px wider and 39 px taller than the inside, as in
+        # test_the_whole_frame_fits_the_screens_free_area, and starts where move() puts it. The work area is wide,
+        # since offscreen fonts run wide: only the height is fitted.
+        free = QRect(0, 0, 1920, 672)
+        window = self.styled_window(free.height())
+        home = self.home_on_screen(window)
+        tabs = window.findChild(QTabWidget)
+
+        def frame() -> QRect:
+            return QRect(window.pos(), window.size() + QSize(8, 39))
+
+        with mock.patch.object(window, "screen") as screen, mock.patch.object(window, "frameGeometry", frame):
+            screen.return_value.availableGeometry.return_value = free
+            fit_to_screen(window)
+            window.show_refresh(FULLEST_HOME)
+            APP.processEvents()
+
+            self.assertTrue(free.contains(window.frameGeometry()), window.frameGeometry())
+            home.verticalScrollBar().setValue(home.verticalScrollBar().maximum())
+            for name in ("Codex 5-hour usage", "Codex weekly usage"):  # Home's bottom row
+                card = next(card for card in home.findChildren(QFrame, "card") if card.accessibleName() == name)
+                self.assertLess(card.mapTo(home.viewport(), card.rect().bottomLeft()).y(), home.viewport().height())
+            # A page lays out its new data only once shown, so Tokens can raise the window's minimum then.
+            for index in (1, 2):  # Tokens and Projects do not scroll: they must fit
+                with self.subTest(page=tabs.tabText(index)):
+                    tabs.setCurrentIndex(index)
+                    APP.processEvents()
+                    page = tabs.widget(index)
+                    self.assertGreaterEqual(page.height(), page.minimumSizeHint().height())
+            APP.processEvents()
+            self.assertTrue(free.contains(window.frameGeometry()), window.frameGeometry())
+
     def test_home_never_scrolls_sideways_and_its_cards_still_set_the_minimum_width(self):
         # AID-050: as before AID-045, Home's cards set the window's minimum width, with room for the scroll bar.
-        window, home = self.short_full_home(560)  # short enough to scroll
+        window, home = self.short_full_home(560)  # a client height short enough to scroll
         page = home.widget()
 
         def narrowest() -> int:
@@ -434,7 +477,7 @@ class MainWindowTest(unittest.TestCase):
 
     def test_tab_reaches_home_whose_keys_scroll_it_and_a_click_clears_the_focus(self):
         # AID-050: like the graph and the table, Home is a Tab stop after the tab bar, with the same focus border.
-        window, home = self.short_full_home(560)  # short enough to scroll
+        window, home = self.short_full_home(560)  # a client height short enough to scroll
         window.activateWindow()
         self.assertTrue(QTest.qWaitForWindowActive(window))
         edge = home.mapTo(window, QPoint(0, home.height() // 2))  # on Home's left border
