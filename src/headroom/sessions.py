@@ -155,7 +155,7 @@ def _entries(path: Path, size: int | None = None) -> Iterator[tuple[dict | None,
                 continue
             yield (entry if isinstance(entry, dict) else None), complete
     if zero_filled and size is None:  # a cwd lookup reads part of a file that is read in full too, which logs
-        log.warning("%d zero-filled line(s) in %s were skipped: left by a crash", zero_filled, path.name)
+        log.warning("%d zero-filled line(s) in %s were skipped", zero_filled, path.name)
 
 
 def _first_lines(f: BinaryIO, size: int) -> Iterator[bytes]:

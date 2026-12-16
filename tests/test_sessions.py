@@ -242,7 +242,7 @@ class ReadTokenRowsTest(unittest.TestCase):
         self.assertEqual((result.rows, result.problems, result.open_row), ([ROW], 0, False))
         self.assertEqual(
             logs.output,
-            ["WARNING:headroom.sessions:3 zero-filled line(s) in sess-1.jsonl were skipped: left by a crash"],
+            ["WARNING:headroom.sessions:3 zero-filled line(s) in sess-1.jsonl were skipped"],
         )
         with self.assertNoLogs(sessions.log):  # a cwd lookup reads part of a file the worker reads in full too
             self.assertIsNone(sessions.recorded_cwd(self.archive, path, path.stat().st_size))
@@ -620,7 +620,7 @@ class ReadPiRowsTest(unittest.TestCase):
         self.assertEqual((result.rows, result.problems), ([PI_ROW], 0))
         self.assertEqual(
             logs.output,
-            [f"WARNING:headroom.sessions:1 zero-filled line(s) in {self.path.name} were skipped: left by a crash"],
+            [f"WARNING:headroom.sessions:1 zero-filled line(s) in {self.path.name} were skipped"],
         )
 
     def test_zero_bytes_at_a_lines_ends_are_removed(self):
