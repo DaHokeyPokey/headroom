@@ -1,6 +1,6 @@
 [project]
 name = "headroom"
-version = "0.2.0"
+version = "0.2.1"
 description = "Headroom: a personal Windows desktop app that shows Claude 5-hour and weekly limit usage and Claude Code token counts."
 requires-python = ">=3.13,<3.14"
 dependencies = [
