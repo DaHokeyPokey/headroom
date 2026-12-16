@@ -20,6 +20,7 @@ from headroom import worker as worker_module
 from headroom.limits import LimitReading
 from headroom.__main__ import data_folder_problem, log_old_folder_left, move_old_data, prepare_data_folder, take_lock
 from headroom.paths import app_data_dir, is_link
+from headroom.window import project_days, project_label
 from headroom.worker import RefreshWorker
 from tests.test_archive import make_dir_link
 from tests.test_limits import CODEX, CODEX_GOOD, GOOD, WEEK_RESET, WRITTEN, file_time_fails, status
@@ -29,8 +30,15 @@ from tests.test_sessions import assistant, pi_header, pi_message
 APP = QCoreApplication.instance() or QCoreApplication([])
 
 PROJECT = "D--made-up"  # the folder name Claude Code gives D:\made\up, the cwd in the made-up lines
+KEY = "d:\\made\\up"  # that folder's project key: its path in one letter case (AID-035)
 SECRET = "SECRET-CONTENT"  # conversation text; it must never reach a log or a signal
 WEEK = timedelta(days=7)
+
+
+def stamp(path: Path, seconds: int) -> None:
+    """Give a file a made-up modified time, seconds after a fixed moment, so files change in a known order."""
+    ns = (1_700_000_000 + seconds) * 10**9
+    os.utime(path, ns=(ns, ns))
 
 
 class StoppedClock(datetime):
@@ -216,15 +224,15 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())
         self.assertEqual(result.refreshed_at, WRITTEN)
         self.assertEqual(result.totals, (20, 40, 60, 80, 200))
-        self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
+        self.assertEqual(result.by_project, [(KEY, "D:\\made\\up", 20, 40, 60, 80, 200)])
         # AID-022: slices count from the weekly reset, Nov 16 20:00 UTC. The lines' Nov 11 10:00 is 5 days 10 hours
         # before it, so in slice -6. WeekEndTest covers a reset that has passed.
-        rows = [(-6, "claude-test", "unknown", "claude-code", PROJECT, "D:\\made\\up", 200)]
+        rows = [(-6, "claude-test", "unknown", "claude-code", KEY, "D:\\made\\up", 200)]
         self.assertEqual(result.by_slice, (GOOD["seven_day"].resets_at, rows))
         # AID-028: the Projects tab's rows, by the lines' local calendar day.
         day = datetime(2026, 11, 11, 10, tzinfo=UTC).astimezone().date()
         self.assertEqual(
-            result.by_day, [(day, "claude-test", "unknown", "claude-code", PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)]
+            result.by_day, [(day, "claude-test", "unknown", "claude-code", KEY, "D:\\made\\up", 20, 40, 60, 80, 200)]
         )
         self.assertEqual(result.limits, GOOD)
         self.assertEqual(result.limit_file_state, "found")
@@ -401,6 +409,41 @@ class RefreshWorkerTest(unittest.TestCase):
         self.worker.run_cycle()
         self.assertEqual(self.results[-1].totals, (20, 40, 60, 80, 200))  # msg_9 and msg_2, not msg_1
 
+    def test_a_refresh_that_fails_after_a_label_was_replaced_keeps_the_earlier_labels_and_checkpoints(self):
+        # PR #18 review 1 (T3): files are read oldest change first, so b replaces the label before c fails. The label,
+        # rows, checkpoints, and what the worker keeps in memory all roll back, and the next refresh reads both.
+        stamp(self.claude_file("a.jsonl", "D:\\made\\up", "msg_1", folder=PROJECT), 1)
+        self.worker.run_cycle()
+        con = self.worker._con
+
+        def state():
+            return (
+                con.execute("SELECT * FROM project").fetchall(), worker_module.store.read_files(con),
+                worker_module.store.token_totals(con), dict(self.worker._seen), dict(self.worker._cwds),
+            )
+
+        before = state()
+        stamp(self.claude_file("b.jsonl", "D:\\Made\\Up", "msg_2", folder=PROJECT), 2)
+        stamp(self.claude_file("c.jsonl", "D:\\MADE\\UP", "msg_3", folder=PROJECT), 3)
+        real = worker_module.read_token_rows
+        labels_at_failure = []
+
+        def newest_file_fails(archive, path):
+            if path.name == "c.jsonl":
+                labels_at_failure.extend(con.execute("SELECT cwd FROM project").fetchall())
+                raise OSError("made-up read failure")
+            return real(archive, path)
+
+        with mock.patch.object(worker_module, "read_token_rows", side_effect=newest_file_fails):
+            self.worker.run_cycle()
+
+        self.assertEqual(labels_at_failure, [("D:\\Made\\Up",)])  # it failed after b's path replaced a's
+        self.assertEqual(self.archive_errors(), ["OSError"])
+        self.assertEqual(state(), before)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].archive_error, None)
+        self.assertEqual(self.results[-1].by_project, [(KEY, "D:\\MADE\\UP", 30, 60, 90, 120, 300)])
+
     def test_rows_and_their_checkpoint_are_stored_together(self):
         # PR #3 review 2: rows stored without their checkpoint stayed after the appended text changed.
         self.write_session(assistant("msg_1", "req_1"))
@@ -508,7 +551,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIsNone(recovered.archive_error)
         self.assertEqual(recovered.totals, (20, 40, 60, 80, 200))
         self.assertEqual([row[-1] for row in recovered.by_day], [200])
-        self.assertEqual(recovered.by_project, [(PROJECT, "D:\\made\\up", 20, 40, 60, 80, 200)])
+        self.assertEqual(recovered.by_project, [(KEY, "D:\\made\\up", 20, 40, 60, 80, 200)])
 
     def test_a_failed_limit_read_still_copies_and_reads_the_sessions(self):
         # Claude Code deletes its old session files, so a failing limit read must not stop the copy (AID-022).
@@ -766,7 +809,7 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertTrue((self.archive / PROJECT / "sess-1.jsonl").is_file())  # Claude Code's files stay where they were
         self.assertEqual((self.archive / "pi" / self.pi_session.relative_to(self.pi_source)).read_bytes(),
                          self.pi_session.read_bytes())
-        self.assertEqual(result.by_project, [(PROJECT, "D:\\made\\up", 11, 22, 33, 44, 110)])
+        self.assertEqual(result.by_project, [(KEY, "D:\\made\\up", 11, 22, 33, 44, 110)])
         self.assertEqual((result.copy_failures, result.format_problems), (0, 0))
         self.assertEqual(
             self.stored("SELECT harness, effort, model FROM token_usage ORDER BY harness"),
@@ -775,15 +818,177 @@ class RefreshWorkerTest(unittest.TestCase):
         for table in ("token_usage", "project", "archived_file"):  # no row or column holds message text
             self.assertNotIn(SECRET, repr(self.stored(f"SELECT COLUMNS(*)::VARCHAR FROM {table}")))  # no pytz needed
 
-    def test_a_drive_letter_in_either_case_is_one_project(self):
-        # PR #13 review 1 (R3), AID-019: Claude Code named this folder from d:\made\up, and Pi recorded D:\made\up.
-        self.session.parent.rmdir()
-        lower = self.source / "d--made-up" / "sess-1.jsonl"
-        lower.parent.mkdir()
-        line = assistant("msg_1", "req_1")
-        line["cwd"] = "d:\\made\\up"
-        lower.write_text(json.dumps(line) + "\n", encoding="utf-8")
+    def test_a_pi_archive_folder_renamed_in_letter_case_is_still_read_as_pi(self):
+        # PR #18 review 2 (R2-M): after the rename the scan gives Pi, and a check made for "pi" alone read Pi's file as
+        # Claude Code's: no rows, but saved as read, so 100 tokens stayed where 110 belong, even after idle refreshes.
+        self.write_session(assistant("msg_1", "req_1"))
         self.write_pi(pi_header(), pi_message())
+        self.worker.run_cycle()
+        self.worker.stop()
+        (self.archive / "pi").rename(self.archive / "Pi")
+        again, results = self.restart()
+
+        again.start()  # no session changed in either tool
+        again.run_cycle()  # an idle refresh
+        again.stop()
+        rebuilt, rebuilt_results = self.restart()
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            rebuilt.start()
+
+        for result in (*results, *rebuilt_results):
+            self.assertIsNone(result.archive_error)
+            self.assertEqual(result.totals, (11, 22, 33, 44, 110))
+            self.assertEqual(result.by_project, [(KEY, "D:\\made\\up", 11, 22, 33, 44, 110)])
+            self.assertEqual({harness for _, _, _, harness, *_ in result.by_day}, {"claude-code", "pi"})
+        self.assertEqual(len(results), 2)
+
+    def claude_file(self, name: str, cwd: str | None, *ids: str, folder: str = "D--work-app") -> Path:
+        """Append one made-up response per ID to a Claude Code session file, its lines recorded in cwd, or in no cwd
+        when it is None."""
+        path = self.source / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            for msg_id in ids:
+                line = assistant(msg_id, msg_id)
+                if cwd is None:
+                    del line["cwd"]
+                else:
+                    line["cwd"] = cwd
+                f.write(json.dumps(line) + "\n")
+        return path
+
+    def pi_file(self, name: str, cwd: str, *ids: str) -> Path:
+        """A made-up Pi session file recorded in cwd, with one response per ID."""
+        path = self.pi_source / "--D--work-app--" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [pi_header(name, cwd), *(pi_message(entry_id) for entry_id in ids)]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        return path
+
+    def write_app(self):
+        """D:\\work\\app's sessions from both tools: 120 tokens. Pi's second session spells the folder another way,
+        last, so the label keeps that spelling (PR #18 review 1, M1)."""
+        stamp(self.claude_file("app.jsonl", "D:\\work\\app", "msg_a"), 1)
+        stamp(self.pi_file("pi-app.jsonl", "D:\\work\\app", "e_a"), 2)
+        stamp(self.pi_file("pi-app2.jsonl", "d:/WORK/app/", "e_a2"), 3)
+
+    def write_work_app(self):
+        """D:\\work-app's sessions from both tools: 210 tokens. Claude Code gives both folders the name D--work-app."""
+        self.claude_file("work-app.jsonl", "D:\\work-app", "msg_b", "msg_c")
+        self.pi_file("pi-work-app.jsonl", "D:\\work-app", "e_b")
+
+    def check_two_projects(self, first, second):
+        """Each folder's sessions arrive in their own refresh, then a READ_RULES change rebuilds them all."""
+        first()
+        self.worker.run_cycle()
+        second()
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            again.start()
+
+        self.assertEqual(self.failures, [])
+        for result in (self.results[-1], results[-1]):
+            self.assertEqual(
+                result.by_project,
+                [
+                    ("d:\\work-app", "D:\\work-app", 21, 42, 63, 84, 210),
+                    ("d:\\work\\app", "d:/WORK/app/", 12, 24, 36, 48, 120),
+                ],
+            )
+            # The Projects tab shows one row per folder, named by its path.
+            projects = project_days(result.by_day, (None, None, None))
+            self.assertEqual(
+                [(project_label(key, cwd), sums[4]) for key, cwd, sums, _ in projects],
+                [("D:\\work-app", 210), ("d:/WORK/app/", 120)],
+            )
+
+    def test_folders_claude_code_gives_one_name_are_two_projects(self):
+        # Issue #14: D:\work\app and D:\work-app both flatten to D--work-app, so their tokens were added up as one.
+        self.check_two_projects(self.write_app, self.write_work_app)
+
+    def test_folders_claude_code_gives_one_name_are_two_projects_whichever_arrives_first(self):
+        self.check_two_projects(self.write_work_app, self.write_app)
+
+    def test_a_database_from_before_path_keys_keeps_each_projects_path_after_the_rebuild(self):
+        # D-075: the READ_RULES bump reads the archive again and refills the project table from its cwd lines, so the
+        # folder-name keys and their entries go, each project keeps its path, and the archive stays as it was.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        self.worker.run_cycle()
+        self.worker.stop()
+        old = duckdb.connect(str(self.archive.parent / "usage.duckdb"))
+        old.execute("UPDATE token_usage SET project = ?", [PROJECT])  # keyed by folder name, as before
+        old.execute("DELETE FROM project")
+        old.execute("INSERT INTO project VALUES (?, ?)", [PROJECT, "D:\\made\\up"])
+        old.execute("UPDATE archived_file SET rules = 4")  # the rules before D-075
+        old.close()
+        archived = {path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}
+        again, results = self.restart()
+
+        again.run_cycle()
+
+        self.assertEqual(results[0].by_project, [(KEY, "D:\\made\\up", 11, 22, 33, 44, 110)])
+        self.assertEqual(again._con.execute("SELECT * FROM project").fetchall(), [(KEY, "D:\\made\\up")])
+        self.assertEqual({path: path.read_bytes() for path in self.archive.rglob("*.jsonl")}, archived)
+
+    @staticmethod
+    def limit_history(con) -> list[list[tuple]]:
+        """Both limit tables' readings in storage order, without last_seen_at, which moves on with every sighting."""
+        return [
+            con.execute(
+                f'SELECT captured_at::VARCHAR, "window", used_percentage, resets_at::VARCHAR FROM {table} ORDER BY id'
+            ).fetchall()
+            for table in ("limit_snapshot", "codex_limit_snapshot")
+        ]
+
+    def test_limit_history_survives_the_upgrade_rebuild_and_its_retry(self):
+        # PR #18 review 2 (R2-L2): the READ_RULES 5 rebuild clears only what the archive gives back, never limit
+        # history, whether it fails partway and rolls back or commits. Each source's first reading is older than its
+        # file now, so a cleared history could not come back from the files.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_pi(pi_header(), pi_message())
+        stamp(self.session, 1)
+        stamp(self.pi_session, 2)  # read after Claude Code's file, so its failure comes partway through the rebuild
+        self.write_status()
+        self.write_codex()
+        self.worker.run_cycle()
+        later = WRITTEN + timedelta(minutes=1)
+        self.status_path.write_text(json.dumps(status(five=18)), encoding="utf-8")
+        os.utime(self.status_path, (later.timestamp(), later.timestamp()))
+        five_hour = {"used_percentage": 43, "resets_at": 1797300600}
+        self.write_codex({"rate_limits": {**CODEX["rate_limits"], "five_hour": five_hour}}, written=later)
+        self.worker.run_cycle()
+        self.worker.stop()
+        old = duckdb.connect(str(self.archive.parent / "usage.duckdb"))
+        old.execute("UPDATE archived_file SET rules = 4")  # the rules before D-075
+        history = self.limit_history(old)
+        old.close()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "read_pi_rows", side_effect=OSError("made-up read failure")):
+            again.run_cycle()
+        after_failure = self.limit_history(again._con)
+        again.run_cycle()
+
+        self.assertEqual([len(readings) for readings in history], [3, 3])  # each source changed once
+        self.assertEqual([result.archive_error for result in results], ["OSError", None])
+        self.assertEqual(results[-1].totals, (11, 22, 33, 44, 110))
+        self.assertEqual(after_failure, history)
+        self.assertEqual(self.limit_history(again._con), history)
+
+    def test_one_folder_in_any_letter_case_is_one_project_named_by_its_latest_path(self):
+        # D-077: Claude Code named this folder from d:\Made\UP and Pi recorded D:\made\up, one folder on Windows. The
+        # label is the path recorded last: archived files are read oldest change first (AID-036).
+        self.session.parent.rmdir()  # D--made-up: the same folder name as d--Made-UP on Windows
+        claude = self.claude_file("sess-1.jsonl", "d:\\Made\\UP", "msg_1", folder="d--Made-UP")
+        stamp(claude, 1)
+        stamp(self.pi_file("pi.jsonl", "D:\\made\\up", "e1"), 2)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].by_project, [(KEY, "D:\\made\\up", 11, 22, 33, 44, 110)])
+        self.claude_file("sess-1.jsonl", "d:\\Made\\UP", "msg_2", folder="d--Made-UP")
+        stamp(claude, 3)  # now Claude Code's file changed last
         self.worker.run_cycle()
         again, results = self.restart()
 
@@ -791,10 +996,167 @@ class RefreshWorkerTest(unittest.TestCase):
             again.start()
 
         for result in (self.results[-1], results[-1]):
-            [(project, cwd, *sums)] = result.by_project
-            self.assertEqual((project, sums), (PROJECT, [11, 22, 33, 44, 110]))
-            self.assertIn(cwd, ("d:\\made\\up", "D:\\made\\up"))
-        self.assertIn("d--made-up", [folder.name for folder in self.archive.iterdir()])  # the archive is not renamed
+            self.assertEqual(result.by_project, [(KEY, "d:\\Made\\UP", 21, 42, 63, 84, 210)])
+        self.assertIn("d--Made-UP", [folder.name for folder in self.archive.iterdir()])  # the archive is not renamed
+
+    def test_a_cwd_named_in_another_letter_case_than_its_archive_folder_is_still_the_files_cwd(self):
+        # AID-041, D-077: Claude Code made d--Made-UP first, so on Windows its D:\made\up sessions land there too.
+        self.session.parent.rmdir()  # D--made-up: the same folder name as d--Made-UP on Windows
+        stamp(self.claude_file("sess-1.jsonl", "D:\\made\\up", "msg_1", folder="d--Made-UP"), 1)
+        stamp(self.pi_file("pi.jsonl", "D:\\Made\\Up", "e1"), 2)
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].by_project, [(KEY, "D:\\Made\\Up", 11, 22, 33, 44, 110)])
+
+    def test_a_refresh_reads_its_files_oldest_change_first_as_a_rebuild_does(self):
+        # AID-036, PR #18 review 1 (P1): a.jsonl comes first in the scan but changed last, so its path is the label.
+        stamp(self.claude_file("c.jsonl", "D:\\MADE\\UP", "msg_0", folder=PROJECT), 0)
+        self.worker.run_cycle()  # a new database is built from the archive; the next refresh reads only new files
+        stamp(self.claude_file("a.jsonl", "D:\\Made\\Up", "msg_1", folder=PROJECT), 2)
+        stamp(self.claude_file("b.jsonl", "D:\\made\\up", "msg_2", folder=PROJECT), 1)
+        real = worker_module.store.clear_token_rows
+
+        with mock.patch.object(worker_module.store, "clear_token_rows", wraps=real) as clear:
+            self.worker.run_cycle()
+        again, results = self.restart()
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            again.start()
+
+        self.assertEqual(clear.call_count, 0)
+        for result in (self.results[-1], results[-1]):
+            self.assertEqual(result.by_project, [(KEY, "D:\\Made\\Up", 30, 60, 90, 120, 300)])
+
+    def test_files_changed_at_the_same_time_are_read_in_path_order_as_a_rebuild_does(self):
+        # AID-036, PR #18 review 1 (T2): the scan finds z.jsonl before the subagent file below it, but the path order
+        # puts z.jsonl last, so its path is the label, in a refresh and after a rebuild.
+        stamp(self.claude_file("c.jsonl", "D:\\MADE\\UP", "msg_0", folder=PROJECT), 0)
+        self.worker.run_cycle()  # a new database is built from the archive; the next refresh reads only new files
+        stamp(self.claude_file("z.jsonl", "D:\\made\\up", "msg_1", folder=PROJECT), 1)
+        stamp(self.claude_file("a.jsonl", "D:\\Made\\Up", "msg_2", folder=f"{PROJECT}/sess-1/subagents"), 1)
+        self.worker.run_cycle()
+        again, results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):  # rebuilds from the archive
+            again.start()
+
+        for result in (self.results[-1], results[-1]):
+            self.assertEqual(result.by_project, [(KEY, "D:\\made\\up", 30, 60, 90, 120, 300)])
+
+    def test_a_claude_code_file_without_a_cwd_counts_under_the_one_its_folder_records(self):
+        # D-076: every file in D--made-up that records a cwd records D:\made\up, so the one without counts there.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.claude_file("sess-2.jsonl", None, "msg_2", folder=PROJECT)
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].by_project, [(KEY, "D:\\made\\up", 20, 40, 60, 80, 200)])
+
+    def test_files_without_a_cwd_count_under_the_folder_name_when_the_recorded_cwds_disagree(self):
+        # D-076: D--work-app holds both D:\work\app's and D:\work-app's sessions, so a file without a cwd could be
+        # either, and is shown under the folder name.
+        self.claude_file("app.jsonl", "D:\\work\\app", "msg_a")
+        self.claude_file("work-app.jsonl", "D:\\work-app", "msg_b")
+        self.claude_file("none.jsonl", None, "msg_c", "msg_d")
+
+        self.worker.run_cycle()
+
+        self.assertEqual(
+            self.results[-1].by_project,
+            [
+                ("D--work-app", None, 20, 40, 60, 80, 200),
+                ("d:\\work-app", "D:\\work-app", 10, 20, 30, 40, 100),
+                ("d:\\work\\app", "D:\\work\\app", 10, 20, 30, 40, 100),
+            ],
+        )
+
+    def test_a_file_without_a_cwd_follows_what_its_folder_records_across_refreshes_and_restarts(self):
+        # AID-037: the same projects whether files arrive in one refresh or several, so a refresh that changes what the
+        # folder's recorded cwds agree on rebuilds the rows already stored for a file without one.
+        self.claude_file("none.jsonl", None, "msg_n", folder=PROJECT)
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].by_project, [(PROJECT, None, 10, 20, 30, 40, 100)])
+        again, results = self.restart()  # a new worker learns the earlier file's cwd from the archive
+        self.claude_file("up.jsonl", "D:\\made\\up", "msg_u", folder=PROJECT)
+        again.start()
+        self.assertEqual(results[-1].by_project, [(KEY, "D:\\made\\up", 20, 40, 60, 80, 200)])
+        self.claude_file("made-up.jsonl", "D:\\made-up", "msg_m", folder=PROJECT)  # also named D--made-up
+        again.run_cycle()
+        split = [
+            (PROJECT, None, 10, 20, 30, 40, 100),
+            ("d:\\made-up", "D:\\made-up", 10, 20, 30, 40, 100),
+            (KEY, "D:\\made\\up", 10, 20, 30, 40, 100),
+        ]
+        self.assertEqual(results[-1].by_project, split)
+        again.stop()
+        rebuilt, rebuilt_results = self.restart()
+
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            rebuilt.start()
+
+        self.assertEqual(rebuilt_results[-1].by_project, split)
+
+    def test_an_archive_folder_renamed_in_letter_case_gives_the_projects_a_rebuild_gives(self):
+        # PR #18 review 1 (M2): Windows paths match their checkpoints in any letter case, but the folder names that
+        # group files (D-076) did not, so the new disagreement was missed and the file without a cwd stayed in
+        # D:\work\app.
+        self.claude_file("app.jsonl", "D:\\work\\app", "msg_a", folder="D--Work-App")
+        self.claude_file("none.jsonl", None, "msg_n", folder="D--Work-App")
+        self.worker.run_cycle()
+        self.assertEqual(self.results[-1].by_project, [("d:\\work\\app", "D:\\work\\app", 20, 40, 60, 80, 200)])
+        (self.archive / "D--Work-App").rename(self.archive / "D--work-app")
+        again, results = self.restart()
+        self.claude_file("work-app.jsonl", "D:\\work-app", "msg_b", folder="D--Work-App")
+
+        again.start()
+
+        split = [
+            ("D--work-app", None, 10, 20, 30, 40, 100),
+            ("d:\\work-app", "D:\\work-app", 10, 20, 30, 40, 100),
+            ("d:\\work\\app", "D:\\work\\app", 10, 20, 30, 40, 100),
+        ]
+        self.assertEqual(results[-1].by_project, split)
+        again.stop()
+        rebuilt, rebuilt_results = self.restart()
+        with mock.patch.object(worker_module, "READ_RULES", worker_module.READ_RULES + 1):
+            rebuilt.start()
+        self.assertEqual(rebuilt_results[-1].by_project, split)
+
+    def test_a_file_that_records_its_cwd_later_moves_all_its_rows_there(self):
+        # AID-037: its first rows were counted under the folder name, and an upsert would leave them there.
+        self.claude_file("sess-1.jsonl", None, "msg_1", folder=PROJECT)
+        self.worker.run_cycle()
+        self.claude_file("sess-1.jsonl", "D:\\made\\up", "msg_2", folder=PROJECT)
+
+        self.worker.run_cycle()
+
+        self.assertEqual(self.results[-1].by_project, [(KEY, "D:\\made\\up", 20, 40, 60, 80, 200)])
+
+    def test_a_file_that_records_its_cwd_after_a_restart_moves_all_its_rows_there(self):
+        # AID-037: the new worker reads what the file recorded when it was last read, not what it records now.
+        self.claude_file("sess-1.jsonl", None, "msg_1", folder=PROJECT)
+        self.worker.run_cycle()
+        again, results = self.restart()
+        self.claude_file("sess-1.jsonl", "D:\\made\\up", "msg_2", folder=PROJECT)
+
+        again.start()
+
+        self.assertEqual(results[-1].by_project, [(KEY, "D:\\made\\up", 20, 40, 60, 80, 200)])
+
+    def test_an_append_beside_a_file_without_a_cwd_does_not_rebuild(self):
+        # AID-037: what the folder's files agree on is unchanged, so nothing stored moves; after a restart too.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.claude_file("none.jsonl", None, "msg_n", folder=PROJECT)
+        self.worker.run_cycle()
+        again, results = self.restart()
+        self.write_session(assistant("msg_2", "req_2"))
+        real = worker_module.store.clear_token_rows
+
+        with mock.patch.object(worker_module.store, "clear_token_rows", wraps=real) as clear:
+            again.start()
+
+        self.assertEqual(clear.call_count, 0)
+        self.assertEqual(results[-1].by_project, [(KEY, "D:\\made\\up", 30, 60, 90, 120, 300)])
 
     def test_reading_the_same_files_again_never_counts_a_row_twice(self):
         self.write_session(assistant("msg_1", "req_1"))

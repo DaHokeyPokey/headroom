@@ -163,8 +163,8 @@ def week_lines(rows: list, weeks_back: int, group: str) -> list[tuple[str, list[
 
 def project_days(rows: list, chosen: tuple[str | None, str | None, str | None]) -> list:
     """The Projects tab's rows from the store.tokens_by_day rows whose model, effort, and harness are the chosen ones
-    (None matches any): per project, its folder, cwd, five sums, and (day, five sums) for each day, newest first.
-    Largest total first, then by folder, as store.tokens_by_project. A project or day with no matching tokens is left
+    (None matches any): per project, its key, cwd, five sums, and (day, five sums) for each day, newest first.
+    Largest total first, then by key, as store.tokens_by_project. A project or day with no matching tokens is left
     out (AID-030, AID-031)."""
     projects: dict[str, tuple[str | None, list[int], dict[date, list[int]]]] = {}
     for day, model, effort, harness, folder, cwd, *sums in rows:
@@ -333,7 +333,7 @@ def tree_items(tree: QTreeWidget) -> Iterator[QTreeWidgetItem]:
 
 
 def tree_key(item: QTreeWidgetItem) -> tuple[str, str | None]:
-    """A row's key: its project's archive folder, and a day row's date too."""
+    """A row's key: its project's key, and a day row's date too."""
     parent = item.parent()
     if parent is None:
         return item.data(0, Qt.ItemDataRole.UserRole), None

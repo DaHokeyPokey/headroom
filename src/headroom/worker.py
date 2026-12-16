@@ -14,7 +14,7 @@ from headroom import store
 from headroom.archive import archive_sessions
 from headroom.limits import LimitReading, LimitTracker
 from headroom.paths import is_link, is_link_entry
-from headroom.sessions import READ_RULES, project_folder_name, project_name, read_pi_rows, read_token_rows
+from headroom.sessions import READ_RULES, project_key, project_name, read_pi_rows, read_token_rows, recorded_cwd
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +65,7 @@ class RefreshWorker(QObject):
         self._codex_limits: LimitTracker | None = None
         self._seen: dict[Path, tuple[int, int, str | None]] = {}  # archived file -> (modified ns, size, digest)
         self._problems: dict[Path, int] = {}  # archived file -> format problems when last read
+        self._cwds: dict[Path, str | None] = {}  # archived Claude Code file -> recorded cwd when last read (AID-037)
         self._rebuild = False  # set when files were read under other READ_RULES; cleared once a rebuild commits
         self._legacy_rows = False  # token rows with no checkpoints; they wait for the archive, then are rebuilt
         self._tokens: tuple | None = None  # the last good token read: (time, totals, by slice, by day, by project)
@@ -208,13 +209,33 @@ class RefreshWorker(QObject):
         rewritten = any(
             path in self._seen and not _appended(path, version, self._seen[path]) for path, version in changed
         )
+        # Windows paths match their checkpoints in any letter case, but a folder renamed only in case would group its
+        # files and name its fallback project two ways (D-076), so it rebuilds under the new name (PR #18 review 1).
+        spelled = {str(path) for path in self._seen}
+        respelled = any(path in self._seen and str(path) not in spelled for path, _ in files)
         if self._rebuild:
             log.warning("Files were read under other rules or none are recorded, so token rows are rebuilt")
         elif rewritten:
             log.warning("An archived file was rewritten, so token rows are rebuilt from the archive")
-        rebuild = self._rebuild or rewritten
+        elif respelled:
+            log.warning("An archived folder or file was renamed in letter case only, so token rows are rebuilt")
+        rebuild = self._rebuild or rewritten or respelled
+        # A file with no recorded cwd counts under what its folder's files record (D-076), so the same projects come
+        # from one refresh or several: a change that moves rows already stored for such a file rebuilds (AID-037).
+        if not rebuild:
+            cwds = self._earlier_cwds(changed)
+            later = {**cwds, **self._recorded_cwds(changed)}
+            after = _projects(self._archive, later)
+            if any(after[path] != project for path, project in _projects(self._archive, cwds).items()):
+                log.warning("A file without a recorded cwd changed project, so token rows are rebuilt")
+                rebuild = True
         if rebuild:
             changed = files
+            later = self._recorded_cwds(files)
+        projects = _projects(self._archive, later)
+        # Oldest change first, so each project's label is its path as recorded last (D-077, AID-036). Only the files
+        # read are sorted, so an idle refresh sorts nothing.
+        changed = sorted(changed, key=lambda file: (file[1][0], file[0]))
         seen, problems = ({}, {}) if rebuild else (dict(self._seen), dict(self._problems))
         # One transaction for the clear and every file's rows and checkpoint, so a failure leaves the database and
         # this cache as they were, and the next refresh starts from the same point (D-050).
@@ -224,12 +245,13 @@ class RefreshWorker(QObject):
                 store.clear_token_rows(self._con)
             for path, version in changed:
                 rel = path.relative_to(self._archive)
-                pi = rel.parts[0] == PI_FOLDER
+                pi = _pi_folder(rel.parts[0])
                 parsed = read_pi_rows(path) if pi else read_token_rows(self._archive, path)
-                store.add_token_rows(self._con, parsed.rows)
-                # A Pi file's project is named after the folder its header gives, which is its cwd.
-                project = project_folder_name(parsed.cwd or "") if pi else project_name(rel.parts[0])
-                store.save_project_cwd(self._con, project, parsed.cwd)
+                rows = parsed.rows
+                if not pi and parsed.cwd is None:
+                    rows = [row._replace(project=projects[path]) for row in rows]
+                store.add_token_rows(self._con, rows)
+                store.save_project_cwd(self._con, parsed.cwd)
                 # A row from a last line with no newline vanishes if text is appended without one, so such a file
                 # gets no digest and its next change rebuilds (D-050). Cut-off last lines give no row and are fine.
                 digest = None if parsed.open_row else _digest(path, version[1])
@@ -247,7 +269,53 @@ class RefreshWorker(QObject):
             self._con.rollback()
             raise
         self._seen, self._problems, self._rebuild, self._legacy_rows = seen, problems, False, False
+        self._cwds = later if rebuild else {**self._cwds, **later}
         log.info("Read %d archived session file(s)", len(changed))
+
+    def _recorded_cwds(self, files: list[tuple[Path, tuple[int, int]]]) -> dict[Path, str | None]:
+        """Each Claude Code file's recorded cwd, in the bytes the scan found."""
+        return {
+            path: recorded_cwd(self._archive, path, version[1])
+            for path, version in files
+            if not _pi_folder(path.relative_to(self._archive).parts[0])
+        }
+
+    def _earlier_cwds(self, changed: list[tuple[Path, tuple[int, int]]]) -> dict[Path, str | None]:
+        """The recorded cwd, as last read, of every file read before in the Claude Code folders the changed files are
+        in: kept from earlier refreshes, or after a restart read from the archive up to the size read then."""
+        folders = {path.relative_to(self._archive).parts[0] for path, _ in changed}
+        folders = {folder for folder in folders if not _pi_folder(folder)}
+        return {
+            path: self._cwds[path] if path in self._cwds else recorded_cwd(self._archive, path, size)
+            for path, (_, size, _) in self._seen.items()
+            if folders and path.relative_to(self._archive).parts[0] in folders
+        }
+
+
+def _pi_folder(folder: str) -> bool:
+    """True for the archive's Pi folder in any letter case: Windows matches a folder renamed only in case to its
+    checkpoints, and the scan gives the new spelling (PR #18 review 2)."""
+    return folder.lower() == PI_FOLDER
+
+
+def _projects(archive: Path, cwds: dict[Path, str | None]) -> dict[Path, str]:
+    """Each Claude Code file's project: its recorded cwd's key, or for a file without one, the key that every file
+    in its archive folder that records one agrees on, else the folder's name (D-076). cwds holds whole folders."""
+    agreed: dict[str, set[str]] = {}
+    for path, cwd in cwds.items():
+        keys = agreed.setdefault(path.relative_to(archive).parts[0], set())
+        if cwd is not None:
+            keys.add(project_key(cwd))
+    projects = {}
+    for path, cwd in cwds.items():
+        folder = path.relative_to(archive).parts[0]
+        if cwd is not None:
+            projects[path] = project_key(cwd)
+        elif len(agreed[folder]) == 1:
+            [projects[path]] = agreed[folder]
+        else:
+            projects[path] = project_name(folder)
+    return projects
 
 
 def _week_end(weekly: LimitReading | None, now: datetime) -> datetime:
