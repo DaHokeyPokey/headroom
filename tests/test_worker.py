@@ -51,6 +51,19 @@ class StoppedClock(datetime):
         return WRITTEN
 
 
+def moving_clock(at: datetime) -> type[datetime]:
+    """A clock for the worker that stays at `at` until a test sets its `current`, so a refresh can take minutes."""
+
+    class Clock(datetime):
+        current = at
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    return Clock
+
+
 class Catcher(QObject):
     """Lives on the main thread, so a signal from the worker thread is delivered here through the event loop."""
 
@@ -604,6 +617,61 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertEqual((early.refreshed_at, early.totals, early.by_project), (None, (0, 0, 0, 0, 0), []))  # none yet
         self.assertFalse(done.in_progress)
         self.assertEqual((done.limits, done.codex_limits, done.totals), (GOOD, CODEX_GOOD, (10, 20, 30, 40, 100)))
+
+    def refresh_until(self, clock: type[datetime], end: datetime, during=lambda: None) -> tuple:
+        """One refresh on clock, whose copy runs `during` and moves the clock on to end. Returns the early and the
+        finished refresh, and how many limit files were read."""
+        sent = []
+        self.worker.refreshed.connect(sent.append)
+        real_copy, real_read = worker_module.archive_sessions, worker_module.LimitTracker.refresh
+
+        def slow_copy(*args):
+            during()
+            clock.current = end
+            return real_copy(*args)
+
+        with (
+            mock.patch.object(worker_module, "datetime", clock),
+            mock.patch.object(worker_module, "archive_sessions", side_effect=slow_copy),
+            mock.patch.object(worker_module.LimitTracker, "refresh", autospec=True, side_effect=real_read) as reads,
+        ):
+            self.worker.run_cycle()
+
+        early, done = sent
+        return early, done, reads.call_count
+
+    def test_a_refresh_that_runs_past_the_weekly_reset_moves_the_graph_on_a_week(self):
+        # PR #30 review R1: the graph's week was set when the limits were read, before the copy, so a refresh that ran
+        # past the weekly reset still ended the graph at that reset.
+        self.write_session(assistant("msg_1", "req_1"))
+        self.write_status()
+        reset = GOOD["seven_day"].resets_at  # Nov 16 20:00 UTC
+
+        early, done, reads = self.refresh_until(moving_clock(reset - timedelta(minutes=1)), reset + timedelta(minutes=2))
+
+        self.assertEqual(reads, 2)  # each limit file once: the week moves on from the reading read first
+        self.assertEqual(early.by_slice, (reset, []))
+        # The lines' Nov 11 10:00 is 12 days 10 hours before Nov 23 20:00, so in slice -13.
+        rows = [(-13, "claude-test", "unknown", "claude-code", KEY, "D:\\made\\up", 100)]
+        self.assertEqual(done.by_slice, (reset + WEEK, rows))
+        self.assertEqual(done.refreshed_at, reset + timedelta(minutes=2))
+
+    def test_with_no_weekly_reading_a_line_written_during_the_refresh_is_in_the_graph(self):
+        # PR #30 review R1: with no weekly reading the graph ended when the refresh started, so a line written while
+        # the copy ran counted in the totals but fell after the graph's last day.
+        written = datetime(2026, 11, 11, 10, tzinfo=UTC)  # the made-up line's time
+
+        early, done, reads = self.refresh_until(
+            moving_clock(written - timedelta(minutes=1)), written + timedelta(minutes=2),
+            lambda: self.write_session(assistant("msg_1", "req_1")),
+        )
+
+        self.assertEqual(reads, 2)
+        self.assertEqual(early.by_slice, (written - timedelta(minutes=1), []))
+        self.assertEqual(done.totals[-1], 100)
+        rows = [(-1, "claude-test", "unknown", "claude-code", KEY, "D:\\made\\up", 100)]
+        self.assertEqual(done.by_slice, (written + timedelta(minutes=2), rows))
+        self.assertEqual(done.refreshed_at, written + timedelta(minutes=2))
 
     def test_the_early_send_keeps_the_last_finished_refreshs_tokens_and_banner_counts(self):
         # AID-062: only the limit readings are new until the refresh ends, so the banner's lines do not flicker.

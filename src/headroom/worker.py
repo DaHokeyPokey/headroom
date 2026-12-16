@@ -151,7 +151,7 @@ class RefreshWorker(QObject):
             self._open()
         # First, so the limit cards fill while a long copy or rebuild runs (AID-062). Each read is guarded, so a failing
         # one stops neither the other nor the copy: Claude Code deletes its old session files. The weekly reset anchors
-        # the token slices (AID-022).
+        # the token slices (AID-022); this anchor is for the send below.
         limits, limit_error = _read_limits(self._limits)
         codex_limits, codex_error = _read_limits(self._codex_limits)
         anchor = _week_end(limits["seven_day"], datetime.now(UTC))
@@ -177,11 +177,15 @@ class RefreshWorker(QObject):
             archive_error = type(exc).__name__
         if limit_error or codex_error:  # reported once the copy is done, as when the limits were read after it
             raise limit_error or codex_error
+        # Taken again after the copy and read, which can take minutes, so the week moves on past a reset passed
+        # meanwhile and holds the lines just read (PR #30 review R1). The weekly reading is still the one read first.
+        now = datetime.now(UTC)
+        anchor = _week_end(limits["seven_day"], now)
         if archive_error is None:
             try:
                 con = self._con
                 self._tokens = (
-                    datetime.now(UTC),
+                    now,
                     store.token_totals(con),
                     (anchor, store.tokens_by_slice(con, anchor)),
                     store.tokens_by_day(con),
