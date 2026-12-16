@@ -2,8 +2,6 @@ import html
 import logging
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
-from itertools import zip_longest
-from pathlib import PureWindowsPath
 
 from PySide6.QtCharts import QBarCategoryAxis, QChart, QChartView, QLineSeries, QValueAxis
 from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QSignalBlocker, QSize, Qt, Signal, Slot
@@ -24,7 +22,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QSystemTrayIcon,
     QTabWidget,
     QTreeWidget,
@@ -50,7 +47,7 @@ COPY_FAILED = (
 LIMIT_FILES = {"Claude": ("statusline-last.json", NO_LIMITS), "Codex": ("codex-limit-last.json", NO_CODEX_LIMITS)}
 FILE_PROBLEMS = {"missing": "not found", "refused": "can't be read", "unreadable": "can't be read"}  # D-031
 COLUMNS = ("Input", "Output", "Cache write", "Cache read", "Total")  # the store's order for its five sums
-HOME_ROWS = (("Input", 0), ("Output", 1), ("Cache read", 3), ("Cache write", 2))  # label, index into the sums
+TOKEN_ROWS = (("Input", 0), ("Output", 1), ("Cache read", 3), ("Cache write", 2))  # label, index into the sums
 NO_WEEK_TOKENS = "No tokens in this week"
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")  # fixed, as DAYS
 WEEK, DAY = timedelta(days=7), timedelta(days=1)
@@ -159,11 +156,9 @@ def banner_text(format_problems: int, failed: bool, copy_failures: int = 0) -> s
     return "\n".join(lines)
 
 
-def project_label(folder: str, cwd: str | None, short: bool = False) -> str:
-    """A project's cwd, or the cwd's last folder when short; the archive folder name when the cwd is unknown."""
-    if cwd is None:
-        return folder
-    return (PureWindowsPath(cwd).name or cwd) if short else cwd
+def project_label(folder: str, cwd: str | None) -> str:
+    """A project's cwd; the archive folder name when the cwd is unknown."""
+    return folder if cwd is None else cwd
 
 
 def filter_label(label: str) -> str:
@@ -310,40 +305,15 @@ def token_card() -> tuple[QFrame, Show]:
     total, empty = QLabel(objectName="bigValue"), QLabel(objectName="muted")
     layout.addWidget(total)
     layout.addWidget(empty)
-    rows = add_rows(layout, [name for name, _ in HOME_ROWS])
+    rows = add_rows(layout, [name for name, _ in TOKEN_ROWS])
     updated = add_updated(layout)
 
     def show(refresh: Refresh | None, now: datetime) -> None:
         has_rows = bool(refresh and refresh.by_project)
         total.setText(compact(refresh.totals[4]) if has_rows else "—")
         set_text(empty, "" if has_rows else NO_TOKENS)
-        for (_, value), (_, index) in zip(rows, HOME_ROWS):
+        for (_, value), (_, index) in zip(rows, TOKEN_ROWS):
             value.setText(compact(refresh.totals[index]) if has_rows else "—")
-        set_text(updated, stamp(refresh.refreshed_at) if refresh and refresh.refreshed_at else "")
-
-    return card, show
-
-
-def top_projects_card() -> tuple[QFrame, Show]:
-    card, layout = new_card("Top projects")
-    empty = QLabel(objectName="muted")
-    layout.addWidget(empty)
-    rows = add_rows(layout, ["", "", ""])
-    for name, _ in rows:
-        # A long name is clipped to the card instead of widening the window; its tooltip shows all of it. The
-        # explicit minimum matters: without it the layout falls back to the label's full text width.
-        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        name.setMinimumWidth(1)
-    updated = add_updated(layout)
-
-    def show(refresh: Refresh | None, now: datetime) -> None:
-        top = refresh.by_project[:3] if refresh else []
-        set_text(empty, "" if top else NO_TOKENS)
-        for (name, value), project in zip_longest(rows, top):
-            label = project_label(project[0], project[1], short=True) if project else ""
-            set_text(name, label)
-            name.setToolTip(label)
-            set_text(value, compact(project[6]) if project else "")
         set_text(updated, stamp(refresh.refreshed_at) if refresh and refresh.refreshed_at else "")
 
     return card, show
@@ -443,10 +413,12 @@ class HomeArea(QScrollArea):
 
 
 def home_page() -> tuple[QWidget, list[Show]]:
-    """A row of 5-hour and weekly cards under "Claude", one under "Codex", then the token cards (D-066)."""
+    """A row of 5-hour and weekly cards under "Claude", and one under "Codex" (D-066, D-085)."""
     page, grid = new_page()
     grid.setRowStretch(1, 0)
-    grid.setRowStretch(4, 1)  # the token cards take any spare height, so both limit rows stay alike
+    # AID-055, AID-058: cards in a row share its height, the tallest card's size hint. No card stretches into the
+    # spare page height: the empty row below takes it.
+    grid.setRowStretch(4, 1)
     shows = []
     for row, agent in ((0, "Claude"), (2, "Codex")):
         grid.addWidget(QLabel(agent, objectName="cardTitle"), row, 0, 1, 2)
@@ -454,10 +426,7 @@ def home_page() -> tuple[QWidget, list[Show]]:
             card, show = limit_card(agent, title, window)
             grid.addWidget(card, row + 1, column)
             shows.append(show)
-    for column, (card, show) in enumerate((token_card(), top_projects_card())):
-        grid.addWidget(card, 4, column)
-        shows.append(show)
-    # AID-045: a short screen scrolls Home rather than cutting off its token cards. With no frame or fill, the
+    # AID-045: a short screen scrolls Home rather than cutting off its bottom cards. With no frame or fill, the
     # window's background shows through as before. Tab reaches it so the keys can scroll it, but a click does not
     # focus it, so clicks still reach MainWindow and clear the focus (AID-050).
     scroll = HomeArea(
@@ -789,8 +758,9 @@ def build_main_window() -> MainWindow:
     window = MainWindow(banner, shows)
     window.setWindowTitle("Headroom")
     window.setCentralWidget(central)
-    # What Home's two rows of limit cards need in Segoe UI with style.qss, within the screen's free area (AID-045).
-    window.resize(QSize(920, 780).boundedTo(QGuiApplication.primaryScreen().availableGeometry().size()))
+    # AID-055: every page fits in less than the 920x640 from before AID-045, so that stays the floor. Within the
+    # screen's free area, as before.
+    window.resize(QSize(920, 640).boundedTo(QGuiApplication.primaryScreen().availableGeometry().size()))
     if QSystemTrayIcon.isSystemTrayAvailable():
         # The icon __main__.py loaded for the window, so headroom.ico is never read again (AID-049).
         window.tray = QSystemTrayIcon(QApplication.windowIcon(), window)
