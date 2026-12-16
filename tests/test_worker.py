@@ -867,6 +867,22 @@ class RefreshWorkerTest(unittest.TestCase):
         self.assertIn("INFO:headroom.worker:No saved close choice: RecursionError", logs.output)
         self.assertNotIn("[[", "\n".join(logs.output))
 
+    def test_a_failed_save_keeps_the_last_saved_choice_and_leaves_no_temporary_file(self):
+        # PR #20 review R3: a save that fails leaves settings.json as it was, so the next start loads the last saved
+        # choice; it does not ask again.
+        self.settings.parent.mkdir(parents=True)
+        self.worker.save_close_choice("quit")
+
+        with (
+            mock.patch.object(worker_module.os, "replace", side_effect=PermissionError("settings.json is in use")),
+            self.assertLogs(worker_module.log, "WARNING") as logs,
+        ):
+            self.worker.save_close_choice("hide")
+
+        self.assertEqual(logs.output, ["WARNING:headroom.worker:The close choice was not saved: PermissionError"])
+        self.assertEqual(sorted(path.name for path in self.settings.parent.glob("settings*")), ["settings.json"])
+        self.assertEqual(self.choice_after_restart(), ["quit"])
+
     def test_a_linked_settings_file_is_neither_read_nor_written_through(self):
         outside = self.root / "outside"
         outside.mkdir()

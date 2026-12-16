@@ -95,7 +95,8 @@ class RefreshWorker(QObject):
     @Slot(str)
     def save_close_choice(self, choice: str) -> None:
         """Save the owner's close choice. Queued from the window, so it runs on this thread, and before a stop sent
-        after it (AID-048). A failure is logged, and the next start asks again."""
+        after it (AID-048). A failure is logged and leaves settings.json as it was, so the next start loads the last
+        saved choice, or the next close asks when none was saved."""
         try:
             _save_close_choice(self._settings, choice)
         except OSError as exc:
